@@ -173,6 +173,14 @@ impl ThreadPool {
                 tb::normalize_draw_ranks(t1);
             }
 
+            if thread_count == 1 {
+                t1.multi_pv = multi_pv;
+                t1.time_manager = time_manager;
+                search::start(t1, report, thread_count);
+                shared.status.set(Status::STOPPED);
+                return;
+            }
+
             let tm = time_manager.clone();
             let root_moves = t1.root_moves.clone();
 
