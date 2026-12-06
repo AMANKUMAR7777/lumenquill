@@ -44,9 +44,8 @@ pub fn message_loop(mut buffer: VecDeque<String>) {
     let mut threads = ThreadPool::new(shared.clone());
     let mut board = Board::starting_position();
 
-    let rx = spawn_listener(shared.clone());
-
     let mut mode = if buffer.is_empty() { Mode::Uci } else { Mode::Cli };
+    let rx = spawn_listener(shared.clone(), mode == Mode::Uci);
 
     loop {
         let message = if let Some(cmd) = buffer.pop_front() {
@@ -111,7 +110,7 @@ pub fn message_loop(mut buffer: VecDeque<String>) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_listener(shared: Arc<SharedContext>) -> std::sync::mpsc::Receiver<String> {
+fn spawn_listener(shared: Arc<SharedContext>, stop_on_eof: bool) -> std::sync::mpsc::Receiver<String> {
     let (tx, rx) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
@@ -119,8 +118,10 @@ fn spawn_listener(shared: Arc<SharedContext>) -> std::sync::mpsc::Receiver<Strin
             let mut message = String::new();
 
             if std::io::stdin().read_line(&mut message).unwrap() == 0 {
-                // EOF received
-                shared.status.set(Status::STOPPED);
+                // A batch with arguments may start with stdin closed.
+                if stop_on_eof {
+                    shared.status.set(Status::STOPPED);
+                }
                 let _ = tx.send("quit".to_string());
                 break;
             }
