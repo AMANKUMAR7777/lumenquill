@@ -3,7 +3,7 @@
 Lumenquill is a Rust chess engine for UCI-compatible GUIs. It builds on [Reckless 0.9.0](https://github.com/codedeliveryservice/Reckless/tree/v0.9.0), with changes to search memory and time management.
 
 - Each root move stores a compact principal variation. Each search worker reuses one scratch table across candidate moves.
-- The time manager preserves the soft search budget at short clocks and checks deadlines more frequently when time is tight.
+- The time manager enforces deadlines from the first search iteration and checks them more frequently when time is tight.
 - UCI searches on checkmate or stalemate return `bestmove 0000`.
 
 The [benchmark report](benchmarks/README.md) describes the matches against Stockfish 19 and Reckless 0.9.0. It includes the settings and game records.

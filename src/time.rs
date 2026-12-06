@@ -19,8 +19,8 @@ mod tests {
     use super::{Limits, TimeManager};
 
     #[test]
-    fn short_clocks_keep_the_full_soft_budget_and_poll_more_often() {
-        let clock = TimeManager::new(Limits::Fischer(200, 10), 1, 20);
+    fn short_clocks_reserve_time_and_poll_more_often() {
+        let clock = TimeManager::new(Limits::Fischer(200, 30), 1, 20);
 
         assert_eq!(clock.soft_bound, Duration::from_millis(12));
         assert_eq!(clock.clock_check_mask, 255);
@@ -31,7 +31,7 @@ mod tests {
     fn cyclic_clock_spends_only_time_already_available() {
         let clock = TimeManager::new(Limits::Cyclic(110, 1000, 1), 1, 20);
 
-        assert_eq!(clock.soft_bound, Duration::from_millis(90));
+        assert_eq!(clock.soft_bound, Duration::from_millis(75));
         assert!(clock.hard_bound <= Duration::from_millis(90));
     }
 }
@@ -68,14 +68,14 @@ impl TimeManager {
             _ => (u64::MAX, u64::MAX),
         };
 
-        // Reserve time to return the best move at the hard deadline. The soft
-        // target only decides whether another iteration is worth starting.
+        // Leave enough time for subsequent moves at the soft target. At the
+        // hard deadline, scale the reserve down when little time remains.
         let reserve = (hard / 8).min(MAX_SEARCH_RESERVE_MS);
 
         Self {
             limits,
             start_time: Instant::now(),
-            soft_bound: Duration::from_millis(soft),
+            soft_bound: Duration::from_millis(soft.saturating_sub(MAX_SEARCH_RESERVE_MS)),
             hard_bound: Duration::from_millis(hard - reserve),
             clock_check_mask: match hard {
                 0..=32 => 63,
