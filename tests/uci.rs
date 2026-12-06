@@ -54,3 +54,15 @@ fn an_expired_clock_reuses_a_cached_move_when_eligible() {
     assert_eq!(moves[1], moves[0], "{output}");
     assert_eq!(moves[2], "a2a3", "{output}");
 }
+
+#[test]
+fn game_clock_returns_the_forced_move_and_fixed_depth_still_searches() {
+    let position = "position fen 8/8/8/8/8/8/r1k5/K7 w - - 0 1";
+    let timed = run(&[position, "go wtime 2000 btime 2000"]);
+    assert!(timed.contains("info string only one eligible move"), "{timed}");
+    assert_eq!(timed.lines().last(), Some("bestmove a1a2"));
+
+    let analysis = run(&[position, "go depth 2"]);
+    assert!(analysis.contains("info depth 2"), "{analysis}");
+    assert_eq!(analysis.lines().last(), Some("bestmove a1a2"));
+}

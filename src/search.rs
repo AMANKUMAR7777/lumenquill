@@ -54,17 +54,11 @@ impl NodeType for NonPV {
 
 pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
     td.completed_depth = 0;
+    td.reset_nodes(thread_count);
 
     td.pv_table.clear(0);
 
     td.multi_pv = td.multi_pv.min(td.root_moves.len());
-
-    let mut average = vec![td.previous_best_score; td.multi_pv];
-    let mut last_best_rootmove = RootMove::default();
-
-    let mut eval_stability = 0;
-    let mut pv_stability = 0;
-    let mut soft_stop_voted = false;
 
     if td.root_moves.is_empty() {
         if report == Report::Full {
@@ -72,6 +66,24 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
         }
         return;
     }
+
+    if td.root_moves.len() == 1 && td.time_manager.uses_game_clock() {
+        if report != Report::None {
+            td.writer.write_line("info string only one eligible move");
+        }
+        return;
+    }
+
+    if td.time_manager.clock_expired() {
+        prefer_cached_root_move(td);
+        return;
+    }
+
+    let mut average = vec![td.previous_best_score; td.multi_pv];
+    let mut last_best_rootmove = RootMove::default();
+    let mut eval_stability = 0;
+    let mut pv_stability = 0;
+    let mut soft_stop_voted = false;
 
     td.nnue.full_refresh(&td.board);
 
@@ -173,7 +185,7 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
 
                 td.root_moves[td.pv_start..=td.pv_index].sort_by_key(|rm| std::cmp::Reverse(rm.score));
 
-                if report == Report::Full && td.shared.nodes.aggregate() > 10_000_000 {
+                if report == Report::Full && td.total_nodes() > 10_000_000 {
                     td.print_uci_info(depth);
                 }
             }
@@ -182,15 +194,8 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
         if td.shared.status.get() == Status::STOPPED && td.completed_depth == 0 {
             // Keep a scored move from the partial iteration when available.
             // Otherwise reuse a cached move in the eligible root group.
-            if td.root_moves[0].score == -Score::INFINITE
-                && let Some(entry) = td.shared.tt.read(td.board.hash(), td.board.fiftymove_clock(), 0)
-                && let Some(index) = td
-                    .root_moves
-                    .iter()
-                    .take_while(|root| root.tb_rank == td.root_moves[0].tb_rank)
-                    .position(|root| root.mv == entry.mv)
-            {
-                td.root_moves.swap(0, index);
+            if td.root_moves[0].score == -Score::INFINITE {
+                prefer_cached_root_move(td);
             }
             break;
         }
@@ -242,7 +247,7 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
             && !(is_loss(td.root_moves[0].display_score) && td.shared.status.get() == Status::STOPPED)
             && (td.shared.status.get() == Status::STOPPED
                 || td.pv_index + 1 == td.multi_pv
-                || td.shared.nodes.aggregate() > 10_000_000)
+                || td.total_nodes() > 10_000_000)
         {
             td.print_uci_info(depth);
         }
@@ -312,6 +317,19 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
             td.print_uci_info(td.root_depth);
         }
         td.previous_best_score = td.root_moves[0].score;
+    }
+    td.publish_nodes();
+}
+
+fn prefer_cached_root_move(td: &mut ThreadData) {
+    if let Some(entry) = td.shared.tt.read(td.board.hash(), td.board.fiftymove_clock(), 0)
+        && let Some(index) = td
+            .root_moves
+            .iter()
+            .take_while(|root| root.tb_rank == td.root_moves[0].tb_rank)
+            .position(|root| root.mv == entry.mv)
+    {
+        td.root_moves.swap(0, index);
     }
 }
 
@@ -1490,7 +1508,7 @@ fn make_move(td: &mut ThreadData, ply: isize, mv: Move, move_count: i32) {
     td.stack[ply].laterality = if ply > 0 { td.stack[ply - 1].laterality } else { 0 }
         + if move_count > 0 { (move_count.ilog2() as i32 - 1).max(0) } else { 0 };
 
-    td.shared.nodes.increment(td.id);
+    td.add_node();
 
     td.nnue.push(mv, &td.board);
     td.board.make_move(mv, &mut td.nnue);

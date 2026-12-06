@@ -90,6 +90,10 @@ impl Counter {
         self.shards[id].inner.load(Ordering::Relaxed)
     }
 
+    fn set(&self, id: usize, value: u64) {
+        self.shards[id].inner.store(value, Ordering::Relaxed);
+    }
+
     pub fn increment(&self, id: usize) {
         self.shards[id].inner.store(self.shards[id].inner.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
@@ -212,6 +216,8 @@ impl<T: Copy + Default, const N: usize> Default for PlyArray<T, N> {
 
 pub struct ThreadData {
     pub id: usize,
+    local_nodes: u64,
+    node_publish_mask: u64,
     pub shared: Arc<SharedContext>,
     pub corrhist: Arc<SharedCorrectionHistory>,
     pub board: Board,
@@ -249,6 +255,8 @@ impl ThreadData {
 
         Self {
             id: 0,
+            local_nodes: 0,
+            node_publish_mask: u64::MAX,
             shared,
             corrhist,
             board: Board::starting_position(),
@@ -283,8 +291,39 @@ impl ThreadData {
         }
     }
 
-    pub fn nodes(&self) -> u64 {
-        self.shared.nodes.get(self.id)
+    pub fn reset_nodes(&mut self, thread_count: usize) {
+        self.local_nodes = 0;
+        self.node_publish_mask = if thread_count == 1 {
+            u64::MAX
+        } else if matches!(self.time_manager.limits(), Limits::Nodes(_)) {
+            0
+        } else {
+            // Other workers only need an approximate live count outside node-limited searches.
+            127
+        };
+    }
+
+    pub const fn nodes(&self) -> u64 {
+        self.local_nodes
+    }
+
+    pub fn total_nodes(&self) -> u64 {
+        if self.node_publish_mask == u64::MAX {
+            self.local_nodes
+        } else {
+            self.shared.nodes.aggregate() - self.shared.nodes.get(self.id) + self.local_nodes
+        }
+    }
+
+    pub fn add_node(&mut self) {
+        self.local_nodes += 1;
+        if self.local_nodes & self.node_publish_mask == 0 {
+            self.publish_nodes();
+        }
+    }
+
+    pub fn publish_nodes(&self) {
+        self.shared.nodes.set(self.id, self.local_nodes);
     }
 
     pub fn corrhist(&self) -> &SharedCorrectionHistory {
@@ -302,7 +341,8 @@ impl ThreadData {
         }
 
         let elapsed = self.time_manager.elapsed();
-        let nps = self.shared.nodes.aggregate() as f64 / elapsed.as_secs_f64();
+        let nodes = self.total_nodes();
+        let nps = nodes as f64 / elapsed.as_secs_f64();
         let ms = elapsed.as_millis();
 
         for pv_index in 0..self.multi_pv {
@@ -360,7 +400,7 @@ impl ThreadData {
                 "info depth {depth} seldepth {} multipv {} score {formatted_score} nodes {} time {ms} nps {nps:.0} hashfull {} tbhits {} pv",
                 root_move.sel_depth,
                 pv_index + 1,
-                self.shared.nodes.aggregate(),
+                nodes,
                 self.shared.tt.hashfull(),
                 self.shared.tb_hits.aggregate(),
             );
@@ -446,26 +486,17 @@ impl Default for PrincipalVariationTable {
     }
 }
 
-#[derive(Clone)]
-pub struct RootPV {
-    table: Box<[Move; MAX_PLY + 1]>,
-    len: usize,
-}
+#[derive(Clone, Default)]
+pub struct RootPV(Vec<Move>);
 
 impl RootPV {
     pub fn line(&self) -> &[Move] {
-        &self.table[..self.len]
+        &self.0
     }
 
     pub fn commit_from_pv(&mut self, src: &PrincipalVariationTable, ply: usize) {
         let len = src.len[ply].min(MAX_PLY + 1);
-        self.len = len;
-        self.table[..len].copy_from_slice(&src.table[ply][..len]);
-    }
-}
-
-impl Default for RootPV {
-    fn default() -> Self {
-        Self { table: Box::new([Move::NULL; MAX_PLY + 1]), len: 0 }
+        self.0.clear();
+        self.0.extend_from_slice(&src.table[ply][..len]);
     }
 }

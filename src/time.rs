@@ -70,7 +70,7 @@ impl TimeManager {
     pub fn soft_limit(&self, td: &ThreadData, multiplier: impl Fn() -> f32) -> bool {
         match self.limits {
             Limits::Infinite | Limits::Depth(_) | Limits::Mate(_) => false,
-            Limits::Nodes(maximum) => td.shared.nodes.aggregate() >= maximum,
+            Limits::Nodes(maximum) => td.total_nodes() >= maximum,
             Limits::Time(_) => self.elapsed() >= self.hard_bound,
             _ => {
                 let soft = Duration::from_secs_f32(self.soft_bound.as_secs_f32() * multiplier());
@@ -82,13 +82,21 @@ impl TimeManager {
     pub fn check_time(&self, td: &ThreadData) -> bool {
         match self.limits {
             Limits::Infinite | Limits::Depth(_) | Limits::Mate(_) => false,
-            Limits::Nodes(maximum) => td.completed_depth > 0 && td.shared.nodes.aggregate() > maximum,
+            Limits::Nodes(maximum) => td.completed_depth > 0 && td.total_nodes() > maximum,
             _ => td.nodes() & self.clock_check_mask == 0 && self.elapsed() >= self.hard_bound,
         }
     }
 
     pub fn limits(&self) -> Limits {
         self.limits.clone()
+    }
+
+    pub fn clock_expired(&self) -> bool {
+        self.use_time_management() && self.elapsed() >= self.hard_bound
+    }
+
+    pub fn uses_game_clock(&self) -> bool {
+        matches!(self.limits, Limits::Fischer(..) | Limits::Cyclic(..))
     }
 
     pub fn use_time_management(&self) -> bool {

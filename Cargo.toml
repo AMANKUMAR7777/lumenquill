@@ -1,6 +1,6 @@
 [package]
 name = "lumenquill"
-version = "0.2.0-dev"
+version = "0.2.0-dev.1"
 license = "AGPL-3.0-only"
 edition = "2024"
 build = "build/build.rs"
