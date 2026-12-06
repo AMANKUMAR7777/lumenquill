@@ -1,0 +1,11 @@
+{
+  "candidate": "Lumenquill",
+  "opponent": "Stockfish-19",
+  "pairs": 24,
+  "wins": 9,
+  "draws": 20,
+  "losses": 19,
+  "score": 0.3958333333333333,
+  "relative_elo": -73.45775877845088,
+  "one_sided_p_value": 0.9927978515625
+}

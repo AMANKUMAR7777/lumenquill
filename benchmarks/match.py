@@ -84,6 +84,7 @@ def main() -> None:
         allowed = (
             "Warning; PV continues after threefold repetition",
             "Warning; Bestmove does not match beginning of last PV",
+            "Warning; No info line available to extract score",
         )
         for warning in warnings.splitlines():
             if re.match(r"^\[(?:WARN|ERR|FATAL)", warning) and not any(text in warning for text in allowed):

@@ -66,3 +66,19 @@ fn game_clock_returns_the_forced_move_and_fixed_depth_still_searches() {
     assert!(analysis.contains("info depth 2"), "{analysis}");
     assert_eq!(analysis.lines().last(), Some("bestmove a1a2"));
 }
+
+#[test]
+fn node_limited_workers_reset_their_counts_between_searches() {
+    let output = run(&["setoption name Threads value 2", "position startpos", "go nodes 4096", "go nodes 4096"]);
+    assert_eq!(output.matches("bestmove ").count(), 2, "{output}");
+
+    for search in output.split("bestmove ").take(2) {
+        let reports: Vec<u64> = search
+            .lines()
+            .filter(|line| line.starts_with("info depth "))
+            .filter_map(|line| line.split_once(" nodes ")?.1.split_whitespace().next()?.parse().ok())
+            .collect();
+        assert!(reports.first().is_some_and(|&nodes| nodes < 4096), "{output}");
+        assert!(reports.last().is_some_and(|&nodes| nodes >= 4096), "{output}");
+    }
+}
