@@ -141,8 +141,8 @@ fn spawn_listener(shared: Arc<SharedContext>) -> std::sync::mpsc::Receiver<Strin
 }
 
 fn uci() {
-    println!("id name Reckless {}", env!("CARGO_PKG_VERSION"));
-    println!("id author Arseniy Surkov, Shahin M. Shahin, and Styx");
+    println!("id name Lumenquill {}", env!("CARGO_PKG_VERSION"));
+    println!("id author Lumenquill and Reckless contributors");
     println!("option name Hash type spin default {DEFAULT_TT_SIZE} min 1 max 262144");
     println!("option name Threads type spin default 1 min 1 max {}", ThreadPool::available_threads());
     println!("option name MoveOverhead type spin default 100 min 0 max 2000");
@@ -185,6 +185,11 @@ fn go(threads: &mut ThreadPool, settings: &Settings, shared: &Arc<SharedContext>
 
     threads.main_thread().multi_pv = settings.multi_pv;
     threads.execute_searches(time_manager, settings.report, shared);
+
+    if threads.main_thread().root_moves.is_empty() {
+        println!("bestmove 0000");
+        return;
+    }
 
     let min_score = threads.iter().map(|v| v.root_moves[0].score).min().unwrap();
     let vote_value = |td: &ThreadData| (td.root_moves[0].score - min_score + 10) * td.completed_depth;

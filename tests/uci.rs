@@ -1,0 +1,46 @@
+use std::process::Command;
+
+fn run(commands: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_lumenquill")).args(commands).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn terminal_positions_return_null_move() {
+    let mate = "position fen 7k/6Q1/6K1/8/8/8/8/8 b - - 0 1";
+    let stalemate = "position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1";
+
+    for position in [mate, stalemate] {
+        assert_eq!(run(&[position, "go depth 2"]).trim(), "bestmove 0000");
+    }
+}
+
+#[test]
+fn an_expired_clock_still_returns_a_legal_move() {
+    let output = run(&["position startpos", "go wtime 0 btime 0"]);
+    let best_move = output.trim().strip_prefix("bestmove ").unwrap();
+    assert!(
+        [
+            "a2a3", "b2b3", "c2c3", "d2d3", "e2e3", "f2f3", "g2g3", "h2h3", "a2a4", "b2b4", "c2c4", "d2d4", "e2e4",
+            "f2f4", "g2g4", "h2h4", "b1a3", "b1c3", "g1f3", "g1h3",
+        ]
+        .contains(&best_move)
+    );
+}
+
+#[test]
+fn each_root_candidate_reports_its_own_variation() {
+    let output = run(&["setoption name MultiPV value 3", "position startpos", "go depth 3"]);
+    let lines = output
+        .lines()
+        .filter(|line| line.starts_with("info depth 3 "))
+        .filter_map(|line| line.split_once(" pv ").map(|(_, pv)| pv))
+        .collect::<Vec<_>>();
+
+    assert_eq!(lines.len(), 3, "{output}");
+    let first_moves =
+        lines.iter().map(|line| line.split_whitespace().next().unwrap()).collect::<std::collections::HashSet<_>>();
+    assert_eq!(first_moves.len(), 3, "{output}");
+    assert!(output.contains(&format!("bestmove {}", lines[0].split_whitespace().next().unwrap())));
+}

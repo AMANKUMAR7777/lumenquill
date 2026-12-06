@@ -1,6 +1,6 @@
 export RUSTFLAGS := -Ctarget-cpu=native
 
-EXE := reckless
+EXE := lumenquill
 TARGET_TUPLE := $(shell rustc --print host-tuple)
 
 ifdef MSYSTEM
@@ -15,9 +15,9 @@ else
 endif
 
 ifeq ($(ENV),UNIX)
-	PGO_MOVE := mv "target/$(TARGET_TUPLE)/release/reckless" "$(NAME)"
+	PGO_MOVE := mv "target/$(TARGET_TUPLE)/release/$(EXE)" "$(NAME)"
 else
-	PGO_MOVE := move /Y "target\$(TARGET_TUPLE)\release\reckless.exe" "$(NAME)"
+	PGO_MOVE := move /Y "target\$(TARGET_TUPLE)\release\$(EXE).exe" "$(NAME)"
 endif
 
 rule:

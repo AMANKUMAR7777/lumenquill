@@ -259,7 +259,7 @@ impl ThreadData {
             );
 
             print!(" {}", root_move.mv.to_uci(&self.board));
-            for mv in root_move.pv.line() {
+            for mv in &root_move.pv {
                 print!(" {}", mv.to_uci(&self.board));
             }
 
@@ -278,7 +278,7 @@ pub struct RootMove {
     pub lowerbound: bool,
     pub sel_depth: i32,
     pub nodes: u64,
-    pub pv: PrincipalVariationTable,
+    pub pv: Vec<Move>,
     pub tb_rank: i32,
     pub tb_score: i32,
 }
@@ -294,22 +294,21 @@ impl Default for RootMove {
             lowerbound: false,
             sel_depth: 0,
             nodes: 0,
-            pv: PrincipalVariationTable::default(),
+            pv: Vec::new(),
             tb_rank: 0,
             tb_score: 0,
         }
     }
 }
 
-#[derive(Clone)]
 pub struct PrincipalVariationTable {
     table: Box<[[Move; MAX_PLY + 1]]>,
     len: [usize; MAX_PLY + 1],
 }
 
 impl PrincipalVariationTable {
-    pub fn line(&self) -> &[Move] {
-        &self.table[0][..self.len[0]]
+    pub fn line(&self, ply: usize) -> &[Move] {
+        &self.table[ply][..self.len[ply]]
     }
 
     pub fn clear(&mut self, ply: usize) {
@@ -323,12 +322,6 @@ impl PrincipalVariationTable {
         for i in 0..self.len[ply + 1] {
             self.table[ply][i + 1] = self.table[ply + 1][i];
         }
-    }
-
-    pub fn commit_full_root_pv(&mut self, src: &Self, start_ply: usize) {
-        let len = src.len[start_ply].min(MAX_PLY + 1);
-        self.len[0] = len;
-        self.table[0][..len].copy_from_slice(&src.table[start_ply][..len]);
     }
 }
 

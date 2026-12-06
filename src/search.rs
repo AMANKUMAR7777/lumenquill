@@ -55,8 +55,6 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
     td.stopped = false;
 
     td.pv_table.clear(0);
-    td.nnue.full_refresh(&td.board);
-
     td.root_moves = td
         .board
         .generate_all_moves()
@@ -64,6 +62,12 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
         .filter(|v| td.board.is_legal(v.mv))
         .map(|v| RootMove { mv: v.mv, ..Default::default() })
         .collect();
+
+    if td.root_moves.is_empty() {
+        return;
+    }
+
+    td.nnue.full_refresh(&td.board);
 
     td.root_in_tb = false;
     td.stop_probing_tb = false;
@@ -176,6 +180,10 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
             }
         }
 
+        if td.stopped && td.completed_depth == 0 {
+            break;
+        }
+
         if !td.stopped {
             td.completed_depth = depth;
         }
@@ -249,11 +257,12 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
         }
     }
 
-    if report == Report::Minimal {
-        td.print_uci_info(td.root_depth);
+    if td.completed_depth > 0 {
+        if report == Report::Minimal {
+            td.print_uci_info(td.root_depth);
+        }
+        td.previous_best_score = td.root_moves[0].score;
     }
-
-    td.previous_best_score = td.root_moves[0].score;
 }
 
 fn search<NODE: NodeType>(
@@ -929,7 +938,8 @@ fn search<NODE: NodeType>(
 
                 root_move.score = score;
                 root_move.sel_depth = td.sel_depth;
-                root_move.pv.commit_full_root_pv(&td.pv_table, 1);
+                root_move.pv.clear();
+                root_move.pv.extend_from_slice(td.pv_table.line(1));
 
                 if move_count > 1 && td.pv_index == 0 {
                     td.best_move_changes += 1;
