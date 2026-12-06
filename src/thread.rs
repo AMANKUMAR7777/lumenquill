@@ -94,6 +94,7 @@ impl Counter {
         self.shards[id].inner.store(value, Ordering::Relaxed);
     }
 
+    #[cfg(feature = "syzygy")]
     pub fn increment(&self, id: usize) {
         self.shards[id].inner.store(self.shards[id].inner.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
