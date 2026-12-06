@@ -12,6 +12,9 @@ pub enum CastlingKind {
 }
 
 impl CastlingKind {
+    pub const KINDS: [[Self; 2]; 2] =
+        [[Self::WhiteQueenside, Self::WhiteKingside], [Self::BlackQueenside, Self::BlackKingside]];
+
     pub const fn landing_square(self) -> Square {
         match self {
             Self::WhiteKingside => Square::G1,
@@ -26,13 +29,13 @@ impl<T> Index<CastlingKind> for [T] {
     type Output = T;
 
     fn index(&self, index: CastlingKind) -> &Self::Output {
-        unsafe { self.get_unchecked(index as usize) }
+        &self[index as usize]
     }
 }
 
 impl<T> IndexMut<CastlingKind> for [T] {
     fn index_mut(&mut self, index: CastlingKind) -> &mut Self::Output {
-        unsafe { self.get_unchecked_mut(index as usize) }
+        &mut self[index as usize]
     }
 }
 
@@ -75,7 +78,7 @@ impl Castling {
                     Color::White => b'A',
                     Color::Black => b'a',
                 };
-                symbol = (rook.file() + base) as char;
+                symbol = (rook.file() as u8 + base) as char;
             }
             result.push(symbol);
         }
@@ -88,6 +91,6 @@ impl<T> Index<Castling> for [T] {
     type Output = T;
 
     fn index(&self, index: Castling) -> &Self::Output {
-        unsafe { self.get_unchecked(index.raw as usize) }
+        &self[index.raw as usize]
     }
 }

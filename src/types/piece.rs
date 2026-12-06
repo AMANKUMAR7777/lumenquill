@@ -56,7 +56,7 @@ impl Piece {
         unsafe { std::mem::transmute(index as u8) }
     }
 
-    pub const fn piece_color(self) -> Color {
+    pub const fn color(self) -> Color {
         unsafe { std::mem::transmute((self as u8) & 1) }
     }
 
@@ -99,22 +99,7 @@ impl TryInto<char> for Piece {
 
 impl Display for Piece {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let piece = match self {
-            Self::WhitePawn => 'P',
-            Self::BlackPawn => 'p',
-            Self::WhiteKnight => 'N',
-            Self::BlackKnight => 'n',
-            Self::WhiteBishop => 'B',
-            Self::BlackBishop => 'b',
-            Self::WhiteRook => 'R',
-            Self::BlackRook => 'r',
-            Self::WhiteQueen => 'Q',
-            Self::BlackQueen => 'q',
-            Self::WhiteKing => 'K',
-            Self::BlackKing => 'k',
-            Self::None => panic!(),
-        };
-        write!(f, "{piece}")
+        write!(f, "{}", TryInto::<char>::try_into(*self).unwrap())
     }
 }
 
@@ -122,13 +107,13 @@ impl<T> Index<Piece> for [T] {
     type Output = T;
 
     fn index(&self, index: Piece) -> &Self::Output {
-        unsafe { self.get_unchecked(index as usize) }
+        &self[index as usize]
     }
 }
 
 impl<T> IndexMut<Piece> for [T] {
     fn index_mut(&mut self, index: Piece) -> &mut Self::Output {
-        unsafe { self.get_unchecked_mut(index as usize) }
+        &mut self[index as usize]
     }
 }
 
@@ -167,12 +152,12 @@ impl<T> Index<PieceType> for [T] {
     type Output = T;
 
     fn index(&self, index: PieceType) -> &Self::Output {
-        unsafe { self.get_unchecked(index as usize) }
+        &self[index as usize]
     }
 }
 
 impl<T> IndexMut<PieceType> for [T] {
     fn index_mut(&mut self, index: PieceType) -> &mut Self::Output {
-        unsafe { self.get_unchecked_mut(index as usize) }
+        &mut self[index as usize]
     }
 }

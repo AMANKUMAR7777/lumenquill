@@ -1,5 +1,5 @@
 use std::{
-    ops::Index,
+    ops::{Index, IndexMut},
     sync::{
         Arc, Condvar, Mutex,
         atomic::Ordering,
@@ -8,15 +8,23 @@ use std::{
     thread::Scope,
 };
 
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsValue;
+
+#[cfg(feature = "syzygy")]
+use crate::tb;
 use crate::{
+    board::Board,
+    numa::NumaReplicatedAccessToken,
     search::{self, Report},
-    thread::{SharedContext, Status, ThreadData},
+    thread::{RootMove, SharedContext, Status, ThreadData},
     time::TimeManager,
+    types::Move,
 };
 
 pub struct ThreadPool {
     pub workers: Vec<WorkerThread>,
-    pub vector: Vec<Box<ThreadData>>,
+    pub vector: Vec<ThreadData>,
 }
 
 impl ThreadPool {
@@ -30,6 +38,8 @@ impl ThreadPool {
     }
 
     pub fn new(shared: Arc<SharedContext>) -> Self {
+        shared.numa_context.set_thread_count(1);
+
         let workers = make_worker_threads(1);
         let data = make_thread_data(shared, &workers);
 
@@ -37,7 +47,10 @@ impl ThreadPool {
     }
 
     pub fn set_count(&mut self, threads: usize) {
+        let threads = threads.clamp(1, Self::available_threads());
         let shared = self.vector[0].shared.clone();
+
+        shared.numa_context.set_thread_count(threads);
 
         self.workers.drain(..).for_each(WorkerThread::join);
         self.workers = make_worker_threads(threads);
@@ -50,26 +63,27 @@ impl ThreadPool {
         &mut self.vector[0]
     }
 
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.vector.len()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Box<ThreadData>> {
+    pub fn iter(&self) -> impl Iterator<Item = &ThreadData> {
         self.vector.iter()
-    }
-
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Box<ThreadData>> {
-        self.vector.iter_mut()
     }
 
     pub fn clear(&mut self) {
         let shared = self.vector[0].shared.clone();
 
+        shared.numa_context.set_thread_count(self.workers.len());
+
         std::mem::drop(self.vector.drain(..));
         self.vector = make_thread_data(shared, &self.workers);
     }
 
-    pub fn execute_searches(&mut self, time_manager: TimeManager, report: Report, shared: &Arc<SharedContext>) {
+    pub fn execute_searches(
+        &mut self, time_manager: TimeManager, report: Report, multi_pv: usize, search_moves: Option<&[Move]>,
+        board: &Board, shared: &Arc<SharedContext>,
+    ) {
         shared.tt.increment_age();
 
         shared.nodes.reset();
@@ -80,6 +94,60 @@ impl ThreadPool {
             x.store((self.main_thread().previous_best_score + 32768) as u32, Ordering::Release);
         });
 
+        #[cfg(target_arch = "wasm32")]
+        {
+            let thread_count = self.vector.len();
+
+            shared.root_in_tb.store(false, Ordering::Relaxed);
+            shared.stop_probing_tb.store(false, Ordering::Relaxed);
+
+            {
+                let t1 = &mut self.vector[0];
+                t1.board = (*board).clone();
+                t1.root_moves =
+                    t1.board.generate_all_moves().iter().map(|v| RootMove { mv: v.mv, ..Default::default() }).collect();
+                if let Some(moves) = search_moves {
+                    t1.root_moves.retain(|rm| moves.contains(&rm.mv));
+                }
+                t1.multi_pv = multi_pv;
+                t1.time_manager = time_manager.clone();
+            }
+
+            let root_moves = self.vector[0].root_moves.clone();
+            for (index, t) in self.vector[1..].iter_mut().enumerate() {
+                t.id = index + 1;
+                t.time_manager = time_manager.clone();
+                t.board = (*board).clone();
+                t.root_moves = root_moves.clone();
+            }
+
+            let (t1, rest) = self.vector.split_first_mut().unwrap();
+            let n_workers = rest.len();
+
+            if n_workers > 0 {
+                crate::thread::WORKERS_REMAINING.store(n_workers, Ordering::Release);
+                crate::thread::WASM_DISPATCH.with(|d| {
+                    if let Some(f) = &*d.borrow() {
+                        let ptrs = js_sys::Array::new();
+                        for t in rest.iter() {
+                            ptrs.push(&JsValue::from(t as *const ThreadData as u32));
+                        }
+                        let _ = f.call2(&JsValue::NULL, &ptrs.into(), &JsValue::from(thread_count as u32));
+                    }
+                });
+            }
+
+            search::start(t1, report, thread_count);
+            shared.status.set(Status::STOPPED);
+
+            if n_workers > 0 {
+                while crate::thread::WORKERS_REMAINING.load(Ordering::Acquire) > 0 {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::scope(|scope| {
             let mut handlers = Vec::new();
 
@@ -88,9 +156,29 @@ impl ThreadPool {
             let (t1, rest) = self.vector.split_first_mut().unwrap();
             let (w1, rest_workers) = self.workers.split_first().unwrap();
 
+            t1.shared.root_in_tb.store(false, Ordering::Relaxed);
+            t1.shared.stop_probing_tb.store(false, Ordering::Relaxed);
+
+            t1.board = (*board).clone();
+            t1.root_moves =
+                t1.board.generate_all_moves().iter().map(|v| RootMove { mv: v.mv, ..Default::default() }).collect();
+            if let Some(moves) = search_moves {
+                t1.root_moves.retain(|rm| moves.contains(&rm.mv));
+            }
+
+            #[cfg(feature = "syzygy")]
+            if t1.board.castling().raw() == 0 && t1.board.occupancies().popcount() <= tb::size() && !t1.board.is_draw(0)
+            {
+                tb::rank_rootmoves(t1);
+                tb::normalize_draw_ranks(t1);
+            }
+
             let tm = time_manager.clone();
+            let root_moves = t1.root_moves.clone();
+
             handlers.push(scope.spawn_into(
                 move || {
+                    t1.multi_pv = multi_pv;
                     t1.time_manager = tm;
 
                     search::start(t1, report, thread_count);
@@ -101,10 +189,13 @@ impl ThreadPool {
 
             for (index, (t, w)) in rest.iter_mut().zip(rest_workers).enumerate() {
                 let tm = time_manager.clone();
+                let root_moves = root_moves.clone();
                 handlers.push(scope.spawn_into(
                     move || {
                         t.id = index + 1;
                         t.time_manager = tm;
+                        t.board = (*board).clone();
+                        t.root_moves = root_moves;
 
                         search::start(t, Report::None, thread_count);
                     },
@@ -127,11 +218,19 @@ impl Index<usize> for ThreadPool {
     }
 }
 
+impl IndexMut<usize> for ThreadPool {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        &mut self.vector[index]
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub struct WorkerThread {
     handle: std::thread::JoinHandle<()>,
     comms: WorkSender,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WorkerThread {
     pub fn join(self) {
         drop(self.comms); // Drop the sender to signal the worker thread to finish
@@ -194,6 +293,7 @@ pub trait ScopeExt<'scope, 'env> {
         F: FnOnce() + Send + 'scope;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<'scope, 'env> ScopeExt<'scope, 'env> for Scope<'scope, 'env> {
     fn spawn_into<'comms, F>(&'scope self, f: F, thread: &'scope WorkerThread) -> ReceiverHandle<'scope>
     where
@@ -221,17 +321,11 @@ impl<'scope, 'env> ScopeExt<'scope, 'env> for Scope<'scope, 'env> {
     }
 }
 
-fn make_worker_thread(id: Option<usize>) -> WorkerThread {
+#[cfg(not(target_arch = "wasm32"))]
+fn make_worker_thread() -> WorkerThread {
     let (sender, receiver) = make_work_channel();
 
     let handle = std::thread::spawn(move || {
-        #[cfg(feature = "numa")]
-        if let Some(id) = id {
-            crate::numa::bind_thread(id);
-        }
-        #[cfg(not(feature = "numa"))]
-        let _ = id;
-
         while let Ok(work) = receiver.receiver.recv() {
             work();
             let (lock, cvar) = &*receiver.completion_signal;
@@ -245,28 +339,34 @@ fn make_worker_thread(id: Option<usize>) -> WorkerThread {
     WorkerThread { handle, comms: sender }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn make_worker_threads(num_threads: usize) -> Vec<WorkerThread> {
-    #[cfg(feature = "numa")]
-    {
-        let concurrency = std::thread::available_parallelism().map_or(1, |n| n.get());
-        (0..num_threads).map(|id| make_worker_thread((num_threads >= concurrency / 2).then_some(id))).collect()
-    }
-    #[cfg(not(feature = "numa"))]
-    {
-        (0..num_threads).map(|_| make_worker_thread(None)).collect()
-    }
+    std::iter::repeat_with(make_worker_thread).take(num_threads).collect()
 }
 
-fn make_thread_data(shared: Arc<SharedContext>, worker_threads: &[WorkerThread]) -> Vec<Box<ThreadData>> {
-    std::thread::scope(|scope| -> Vec<Box<ThreadData>> {
+#[cfg(not(target_arch = "wasm32"))]
+fn make_thread_data(shared: Arc<SharedContext>, worker_threads: &[WorkerThread]) -> Vec<ThreadData> {
+    std::thread::scope(|scope| -> Vec<ThreadData> {
+        let cfg = shared.numa_context.get_numa_config();
+        let should_bind = cfg.suggests_binding_threads(worker_threads.len());
+        let numa_nodes = cfg.distribute_threads_among_numa_nodes(worker_threads.len());
+
         let handles = worker_threads
             .iter()
-            .map(|worker| {
+            .enumerate()
+            .map(|(index, worker)| {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let shared = shared.clone();
+                let cfg = cfg.clone();
+                let numa_node = numa_nodes[index];
                 let join_handle = scope.spawn_into(
                     move || {
-                        tx.send(Box::new(ThreadData::new(shared))).unwrap();
+                        let token = if should_bind {
+                            cfg.bind_current_thread_to_numa_node(numa_node)
+                        } else {
+                            NumaReplicatedAccessToken::new(0)
+                        };
+                        tx.send(Box::new(ThreadData::new(shared, token))).unwrap();
                     },
                     worker,
                 );
@@ -274,13 +374,32 @@ fn make_thread_data(shared: Arc<SharedContext>, worker_threads: &[WorkerThread])
             })
             .collect::<Vec<_>>();
 
-        let mut thread_data: Vec<Box<ThreadData>> = Vec::with_capacity(handles.len());
+        let mut thread_data: Vec<ThreadData> = Vec::with_capacity(handles.len());
         for (rx, handle) in handles {
             let td = rx.recv().unwrap();
-            thread_data.push(td);
+            thread_data.push(*td);
             handle.join();
         }
 
         thread_data
     })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub struct WorkerThread;
+
+#[cfg(target_arch = "wasm32")]
+impl WorkerThread {
+    pub fn join(self) {}
+}
+
+#[cfg(target_arch = "wasm32")]
+fn make_worker_threads(num_threads: usize) -> Vec<WorkerThread> {
+    std::iter::repeat_with(|| WorkerThread).take(num_threads).collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn make_thread_data(shared: Arc<SharedContext>, worker_threads: &[WorkerThread]) -> Vec<ThreadData> {
+    let token = NumaReplicatedAccessToken::new(0);
+    worker_threads.iter().map(|_| ThreadData::new(shared.clone(), token)).collect()
 }

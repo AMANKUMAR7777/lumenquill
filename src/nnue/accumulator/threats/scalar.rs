@@ -1,8 +1,7 @@
 use crate::{
     board::Board,
     lookup::{attacks, bishop_attacks, king_attacks, knight_attacks, pawn_attacks, ray_pass, rook_attacks},
-    nnue::ThreatAccumulator,
-    nnue::accumulator::ThreatDelta,
+    nnue::accumulator::threats::{ThreatAccumulator, ThreatDelta},
     types::{Bitboard, Color, Piece, PieceType, Square},
 };
 
@@ -30,8 +29,8 @@ fn push_threats_single(
     let bishop_attacks = bishop_attacks(square, occupancies);
     let queen_attacks = rook_attacks | bishop_attacks;
 
-    let diagonal = (board.pieces(PieceType::Bishop) | board.pieces(PieceType::Queen)) & bishop_attacks;
-    let orthogonal = (board.pieces(PieceType::Rook) | board.pieces(PieceType::Queen)) & rook_attacks;
+    let diagonal = board.pieces2(PieceType::Bishop, PieceType::Queen) & bishop_attacks;
+    let orthogonal = board.pieces2(PieceType::Rook, PieceType::Queen) & rook_attacks;
 
     for from in (diagonal | orthogonal) & occupancies {
         let sliding_piece = board.piece_on(from);
@@ -44,8 +43,8 @@ fn push_threats_single(
         deltas.push(ThreatDelta::new(sliding_piece, from, piece, square, add));
     }
 
-    let black_pawns = board.of(PieceType::Pawn, Color::Black) & pawn_attacks(square, Color::White);
-    let white_pawns = board.of(PieceType::Pawn, Color::White) & pawn_attacks(square, Color::Black);
+    let black_pawns = board.colored_pieces(Color::Black, PieceType::Pawn) & pawn_attacks(square, Color::White);
+    let white_pawns = board.colored_pieces(Color::White, PieceType::Pawn) & pawn_attacks(square, Color::Black);
 
     let knights = board.pieces(PieceType::Knight) & knight_attacks(square);
     let kings = board.pieces(PieceType::King) & king_attacks(square);
@@ -74,11 +73,11 @@ pub fn push_threats_on_mutate(
     let rook_attacks = rook_attacks(square, occupancies);
     let bishop_attacks = bishop_attacks(square, occupancies);
 
-    let diagonal = (board.pieces(PieceType::Bishop) | board.pieces(PieceType::Queen)) & bishop_attacks;
-    let orthogonal = (board.pieces(PieceType::Rook) | board.pieces(PieceType::Queen)) & rook_attacks;
+    let diagonal = board.pieces2(PieceType::Bishop, PieceType::Queen) & bishop_attacks;
+    let orthogonal = board.pieces2(PieceType::Rook, PieceType::Queen) & rook_attacks;
 
-    let black_pawns = board.of(PieceType::Pawn, Color::Black) & pawn_attacks(square, Color::White);
-    let white_pawns = board.of(PieceType::Pawn, Color::White) & pawn_attacks(square, Color::Black);
+    let black_pawns = board.colored_pieces(Color::Black, PieceType::Pawn) & pawn_attacks(square, Color::White);
+    let white_pawns = board.colored_pieces(Color::White, PieceType::Pawn) & pawn_attacks(square, Color::Black);
 
     let knights = board.pieces(PieceType::Knight) & knight_attacks(square);
     let kings = board.pieces(PieceType::King) & king_attacks(square);

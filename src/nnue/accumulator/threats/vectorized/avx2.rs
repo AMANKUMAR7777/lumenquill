@@ -1,12 +1,8 @@
 use std::arch::x86_64::*;
 
+use super::{PIECE_TO_BIT_TABLE, RAY_ATTACKERS_MASK, RAY_ATTACKS_MASK, RAY_PERMUTATIONS, RAY_SLIDERS_MASK};
 use crate::{
-    nnue::{
-        accumulator::{ThreatAccumulator, ThreatDelta},
-        threats::vectorized::{
-            PIECE_TO_BIT_TABLE, RAY_ATTACKERS_MASK, RAY_ATTACKS_MASK, RAY_PERMUTATIONS, RAY_SLIDERS_MASK,
-        },
-    },
+    nnue::accumulator::threats::{ThreatAccumulator, ThreatDelta},
     types::{Piece, Square},
 };
 
@@ -41,7 +37,7 @@ pub fn closest_on_rays(rays: [__m256i; 2]) -> u64 {
     x & occupied
 }
 
-pub fn ray_fill(x: u64) -> u64 {
+pub const fn ray_fill(x: u64) -> u64 {
     let x = (x + 0x7E7E7E7E7E7E7E7E) & 0x8080808080808080;
     x - (x >> 7)
 }
@@ -162,8 +158,8 @@ pub fn splat_xray_threats(
         let attacker = unsafe { pieces.get_unchecked(slider) };
         let attacker_sq = unsafe { squares.get_unchecked(slider) };
         // SAFETY: victim is always less than 64
-        let attacked = unsafe { pieces.get_unchecked((victim + 32) % 64) };
-        let attacked_sq = unsafe { squares.get_unchecked((victim + 32) % 64) };
+        let attacked = unsafe { pieces.get_unchecked((victim + 32) & 63) };
+        let attacked_sq = unsafe { squares.get_unchecked((victim + 32) & 63) };
 
         accum.delta.push(ThreatDelta::new(*attacker, *attacker_sq, *attacked, *attacked_sq, add));
 

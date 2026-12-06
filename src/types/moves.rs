@@ -42,22 +42,18 @@ impl Move {
     }
 
     pub const fn from(self) -> Square {
-        Square::new((self.0 & 0b0000_0000_0011_1111) as u8)
+        Square::new((self.0 & 0b0011_1111) as u8)
     }
 
     pub const fn to(self) -> Square {
-        Square::new(((self.0 & 0b0000_1111_1100_0000) >> 6) as u8)
-    }
-
-    pub const fn encoded(self) -> usize {
-        (self.0 & 0b0000_1111_1111_1111) as usize
+        Square::new(((self.0 >> 6) & 0b0011_1111) as u8)
     }
 
     pub const fn kind(self) -> MoveKind {
         unsafe { mem::transmute((self.0 >> 12) as u8) }
     }
 
-    pub const fn is_some(self) -> bool {
+    pub const fn is_present(self) -> bool {
         !self.is_null()
     }
 
@@ -66,32 +62,33 @@ impl Move {
     }
 
     pub const fn is_quiet(self) -> bool {
-        self.is_some() && !self.is_noisy()
+        self.is_present() && !self.is_noisy()
     }
 
+    // Sneaky bit-twidling.  If we just look at the last 3 bits (& 7), anything
+    // greater than Castling is a queen push promotion or a capture.
     pub const fn is_noisy(self) -> bool {
-        matches!(
-            self.kind(),
-            MoveKind::Capture
-                | MoveKind::EnPassant
-                | MoveKind::PromotionQ
-                | MoveKind::PromotionCaptureN
-                | MoveKind::PromotionCaptureB
-                | MoveKind::PromotionCaptureR
-                | MoveKind::PromotionCaptureQ
-        )
+        (self.kind() as u8 & 7) > MoveKind::Castling as u8
+    }
+
+    pub const fn is_special(self) -> bool {
+        (self.kind() as u8 & 11) != 0
     }
 
     pub const fn is_capture(self) -> bool {
-        (self.0 >> 14) & 1 != 0
+        self.0 & (1 << 14) != 0
     }
 
     pub const fn is_promotion(self) -> bool {
-        (self.0 >> 15) != 0
+        self.0 & (1 << 15) != 0
     }
 
     pub const fn is_en_passant(self) -> bool {
         matches!(self.kind(), MoveKind::EnPassant)
+    }
+
+    pub fn capture_sq(self) -> Square {
+        self.to() ^ (self.is_en_passant() as u8 * 8)
     }
 
     pub const fn is_castling(self) -> bool {
@@ -102,13 +99,33 @@ impl Move {
         matches!(self.kind(), MoveKind::DoublePush)
     }
 
-    pub const fn promotion_piece(self) -> Option<PieceType> {
-        match self.kind() {
-            MoveKind::PromotionN | MoveKind::PromotionCaptureN => Some(PieceType::Knight),
-            MoveKind::PromotionB | MoveKind::PromotionCaptureB => Some(PieceType::Bishop),
-            MoveKind::PromotionR | MoveKind::PromotionCaptureR => Some(PieceType::Rook),
-            MoveKind::PromotionQ | MoveKind::PromotionCaptureQ => Some(PieceType::Queen),
-            _ => None,
+    pub const fn promo_piece_type(self) -> PieceType {
+        debug_assert!(self.is_promotion());
+        PieceType::new(((self.kind() as usize) & 3) + PieceType::Knight as usize)
+    }
+
+    #[cfg(feature = "syzygy")]
+    pub const fn to_tb_move(self) -> crate::bindings::TbMove {
+        const fn promo_bits(pt: PieceType) -> crate::bindings::TbMove {
+            match pt {
+                PieceType::Queen => 1,
+                PieceType::Rook => 2,
+                PieceType::Bishop => 3,
+                PieceType::Knight => 4,
+                _ => unreachable!(),
+            }
+        }
+
+        let from = self.from() as u16;
+        let to = self.to() as u16;
+
+        let base = (from << 6) | to;
+
+        if self.is_promotion() {
+            let promo = promo_bits(self.promo_piece_type()) & 0x7;
+            base | (promo << 12)
+        } else {
+            base
         }
     }
 
@@ -123,15 +140,21 @@ impl Move {
         let mut output = format!("{}{}", self.from(), self.to());
 
         if self.is_promotion() {
-            match self.promotion_piece() {
-                Some(PieceType::Knight) => output.push('n'),
-                Some(PieceType::Bishop) => output.push('b'),
-                Some(PieceType::Rook) => output.push('r'),
-                Some(PieceType::Queen) => output.push('q'),
+            match self.promo_piece_type() {
+                PieceType::Knight => output.push('n'),
+                PieceType::Bishop => output.push('b'),
+                PieceType::Rook => output.push('r'),
+                PieceType::Queen => output.push('q'),
                 _ => (),
             }
         }
 
         output
+    }
+}
+
+impl Default for Move {
+    fn default() -> Self {
+        Move::NULL
     }
 }

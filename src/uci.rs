@@ -10,7 +10,7 @@ use crate::{
     time::{Limits, TimeManager},
     tools,
     transposition::DEFAULT_TT_SIZE,
-    types::{Color, MAX_MOVES, Move, Score, is_decisive, is_loss, is_win},
+    types::{Color, MAX_MOVES, Move, Piece, Score, Square, is_decisive, is_loss, is_win},
 };
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -37,10 +37,12 @@ impl Default for Settings {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn message_loop(mut buffer: VecDeque<String>) {
     let shared = Arc::new(SharedContext::default());
     let mut settings = Settings::default();
     let mut threads = ThreadPool::new(shared.clone());
+    let mut board = Board::starting_position();
 
     let rx = spawn_listener(shared.clone());
 
@@ -67,8 +69,8 @@ pub fn message_loop(mut buffer: VecDeque<String>) {
 
             ["isready"] => println!("readyok"),
 
-            ["go", tokens @ ..] => go(&mut threads, &settings, &shared, tokens),
-            ["position", tokens @ ..] => position(&mut threads, &settings, tokens),
+            ["go", tokens @ ..] => go(&mut threads, &settings, &board, &shared, tokens),
+            ["position", tokens @ ..] => position(&mut board, &settings, tokens),
             ["setoption", tokens @ ..] => set_option(&mut threads, &mut settings, &shared, tokens),
             ["ucinewgame"] => reset(&mut threads, &shared),
 
@@ -80,14 +82,19 @@ pub fn message_loop(mut buffer: VecDeque<String>) {
 
             // Non-UCI commands
             ["compiler"] => compiler(),
-            ["eval"] => eval(threads.main_thread()),
-            ["d"] => println!("{}", threads.main_thread().board),
+            ["eval"] => eval(threads.main_thread(), &board),
+            ["d"] => println!("{board}"),
             ["bench", args @ ..] => match mode {
                 Mode::Uci => tools::bench::<true>(args),
                 Mode::Cli => tools::bench::<false>(args),
             },
-            ["perft", depth] => tools::perft(depth.parse().unwrap(), &mut threads.main_thread().board),
+            ["speedtest", args @ ..] => tools::speedtest(args),
+            ["perft", depth] => tools::perft(depth.parse().unwrap(), &mut board),
             ["perft"] => eprintln!("Usage: perft <depth>"),
+            ["simpleperft", depth] => tools::simple_perft(depth.parse().unwrap(), &mut board),
+            ["simpleperft"] => eprintln!("Usage: simpleperft <depth>"),
+            ["islegalperft", depth] => tools::is_legal_perft(depth.parse().unwrap(), &mut board),
+            ["islegalperft"] => eprintln!("Usage: islegalperft <depth>"),
 
             // Ignore empty lines
             [] => (),
@@ -103,6 +110,7 @@ pub fn message_loop(mut buffer: VecDeque<String>) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn spawn_listener(shared: Arc<SharedContext>) -> std::sync::mpsc::Receiver<String> {
     let (tx, rx) = std::sync::mpsc::channel();
 
@@ -112,9 +120,9 @@ fn spawn_listener(shared: Arc<SharedContext>) -> std::sync::mpsc::Receiver<Strin
 
             if std::io::stdin().read_line(&mut message).unwrap() == 0 {
                 // EOF received
-                if shared.status.get() != Status::RUNNING {
-                    let _ = tx.send("quit".to_string());
-                }
+                shared.status.set(Status::STOPPED);
+                let _ = tx.send("quit".to_string());
+                break;
             }
 
             match message.trim_end() {
@@ -141,7 +149,7 @@ fn spawn_listener(shared: Arc<SharedContext>) -> std::sync::mpsc::Receiver<Strin
 }
 
 fn uci() {
-    println!("id name Lumenquill {}", env!("CARGO_PKG_VERSION"));
+    println!("id name Lumenquill {}", env!("ENGINE_VERSION"));
     println!("id author Lumenquill and Reckless contributors");
     println!("option name Hash type spin default {DEFAULT_TT_SIZE} min 1 max 262144");
     println!("option name Threads type spin default 1 min 1 max {}", ThreadPool::available_threads());
@@ -170,23 +178,33 @@ fn reset(threads: &mut ThreadPool, shared: &Arc<SharedContext>) {
     threads.clear();
     shared.tt.clear(threads.len());
 
-    for corrhist in unsafe { shared.replicator.get_all() } {
+    for corrhist in shared.history.all() {
         corrhist.pawn.clear();
-        corrhist.minor.clear();
         corrhist.non_pawn[Color::White].clear();
         corrhist.non_pawn[Color::Black].clear();
     }
 }
 
-fn go(threads: &mut ThreadPool, settings: &Settings, shared: &Arc<SharedContext>, tokens: &[&str]) {
-    let board = &threads.main_thread().board;
+fn go(threads: &mut ThreadPool, settings: &Settings, board: &Board, shared: &Arc<SharedContext>, tokens: &[&str]) {
+    let search_moves = match parse_search_moves(board, tokens) {
+        Ok(moves) => moves,
+        Err(error) => {
+            eprintln!("{error}");
+            return;
+        }
+    };
+
+    if search_moves.as_ref().is_some_and(Vec::is_empty) {
+        println!("bestmove 0000");
+        return;
+    }
+
     let limits = parse_limits(board.side_to_move(), tokens);
     let time_manager = TimeManager::new(limits, board.fullmove_number(), settings.move_overhead);
 
-    threads.main_thread().multi_pv = settings.multi_pv;
-    threads.execute_searches(time_manager, settings.report, shared);
+    threads.execute_searches(time_manager, settings.report, settings.multi_pv, search_moves.as_deref(), board, shared);
 
-    if threads.main_thread().root_moves.is_empty() {
+    if threads[0].root_moves.is_empty() {
         println!("bestmove 0000");
         return;
     }
@@ -237,25 +255,24 @@ fn go(threads: &mut ThreadPool, settings: &Settings, shared: &Arc<SharedContext>
     }
 
     if best != 0 {
-        threads[best].print_uci_info(threads[best].completed_depth);
+        let depth = threads[best].completed_depth;
+        threads[best].print_uci_info(depth);
     }
 
-    println!("bestmove {}", threads[best].root_moves[0].mv.to_uci(&threads.main_thread().board));
+    println!("bestmove {}", threads[best].root_moves[0].mv.to_uci(board));
     crate::misc::dbg_print();
 }
 
-fn position(threads: &mut ThreadPool, settings: &Settings, mut tokens: &[&str]) {
-    let mut board = Board::default();
-
+fn position(board: &mut Board, settings: &Settings, mut tokens: &[&str]) {
     while !tokens.is_empty() {
         match tokens {
             ["startpos", rest @ ..] => {
-                board = Board::starting_position();
+                *board = Board::starting_position();
                 tokens = rest;
             }
             ["fen", rest @ ..] => {
                 match Board::from_fen(&rest.join(" ")) {
-                    Ok(b) => board = b,
+                    Ok(b) => *board = b,
                     Err(e) => eprintln!("Invalid FEN: {e:?}"),
                 }
                 board.set_frc(settings.frc);
@@ -263,27 +280,19 @@ fn position(threads: &mut ThreadPool, settings: &Settings, mut tokens: &[&str]) 
             }
             ["moves", rest @ ..] => {
                 for uci_move in rest {
-                    make_uci_move(&mut board, uci_move);
+                    make_uci_move(board, uci_move);
                 }
                 break;
             }
-            _ => {
-                tokens = &tokens[1..];
-                continue;
-            }
+            _ => tokens = &tokens[1..],
         }
-    }
-
-    for thread in threads.iter_mut() {
-        thread.board = board.clone();
     }
 }
 
 fn make_uci_move(board: &mut Board, uci_move: &str) {
     let moves = board.generate_all_moves();
     if let Some(mv) = moves.iter().map(|entry| entry.mv).find(|mv| mv.to_uci(board) == uci_move) {
-        board.make_move(mv, &mut NullBoardObserver {});
-        board.advance_fullmove_counter();
+        board.make_move(mv, &mut NullBoardObserver);
     }
 }
 
@@ -303,8 +312,8 @@ fn set_option(threads: &mut ThreadPool, settings: &mut Settings, shared: &Arc<Sh
             println!("info string set Hash to {v} MB");
         }
         ["name", "Threads", "value", v] => {
-            threads.set_count(v.parse().unwrap());
-            println!("info string set Threads to {v}");
+            threads.set_count(v.parse().unwrap_or(1));
+            println!("info string set Threads to {}", threads.len());
         }
         ["name", "MoveOverhead", "value", v] => {
             settings.move_overhead = v.parse().unwrap();
@@ -332,13 +341,97 @@ fn set_option(threads: &mut ThreadPool, settings: &mut Settings, shared: &Arc<Sh
     }
 }
 
-fn eval(td: &mut ThreadData) {
-    td.nnue.full_refresh(&td.board);
-    let eval = match td.board.side_to_move() {
-        Color::White => td.nnue.evaluate(&td.board),
-        Color::Black => -td.nnue.evaluate(&td.board),
+fn eval(td: &mut ThreadData, board: &Board) {
+    td.nnue.full_refresh(board);
+    td.nnue.evaluate(board);
+
+    let side = board.side_to_move();
+
+    println!("NNUE derived piece values:");
+    println!("+-------+-------+-------+-------+-------+-------+-------+-------+");
+    for rank in (0..8).rev() {
+        print!("|");
+        for file in 0..8 {
+            let sq = Square::from_rank_file(rank, file);
+            let piece = board.piece_on(sq);
+            let piece_str = if piece == Piece::None { " ".to_string() } else { piece.to_string() };
+            print!("  {piece_str:^3}  |");
+        }
+        println!();
+
+        print!("|");
+        for file in 0..8 {
+            let sq = Square::from_rank_file(rank, file);
+            match td.nnue.piece_contribution(board, sq) {
+                None => print!("       |"),
+                Some(v) => {
+                    let white_relative = if side == Color::White { v } else { -v };
+                    let val = white_relative as f32 / 100.0;
+                    print!("{val:+6.2} |");
+                }
+            }
+        }
+        println!();
+        println!("+-------+-------+-------+-------+-------+-------+-------+-------+");
+    }
+
+    let used_bucket = crate::nnue::OUTPUT_BUCKETS_LAYOUT[board.occupancies().popcount()];
+
+    println!("\nNNUE output buckets (White's POV):");
+    println!("+-------------+------------+");
+    println!("|   Buckets   |   Total    |");
+    println!("+-------------+------------+");
+
+    for bucket in 0..8 {
+        let raw_score = td.nnue.eval_with_bucket(board, bucket);
+        let white_score = if side == Color::White { raw_score } else { -raw_score };
+        let total = white_score as f32 / 100.0;
+
+        if bucket == used_bucket {
+            println!("|  >   {bucket:<7}| {total:+7.2}    |");
+        } else {
+            println!("|{bucket:^13}| {total:+7.2}    |");
+        }
+    }
+    println!("+-------------+------------+");
+
+    let final_eval = td.nnue.evaluate(board);
+    let final_total = (if side == Color::White { final_eval } else { -final_eval }) as f32 / 100.0;
+    println!("\nNNUE evaluation        {final_total:+.2} (White's POV)");
+}
+
+fn parse_search_moves(board: &Board, tokens: &[&str]) -> Result<Option<Vec<Move>>, String> {
+    let Some(index) = tokens.iter().position(|&token| token == "searchmoves") else {
+        return Ok(None);
     };
-    println!("{eval}");
+
+    let legal_moves = board.generate_all_moves();
+    let mut moves = Vec::new();
+
+    for &token in tokens.iter().skip(index + 1).take_while(|&&token| {
+        !matches!(
+            token,
+            "searchmoves"
+                | "ponder"
+                | "wtime"
+                | "btime"
+                | "winc"
+                | "binc"
+                | "movestogo"
+                | "depth"
+                | "nodes"
+                | "mate"
+                | "movetime"
+                | "infinite"
+        )
+    }) {
+        let Some(mv) = legal_moves.iter().map(|entry| entry.mv).find(|mv| mv.to_uci(board) == token) else {
+            return Err(format!("Invalid searchmove: '{token}'"));
+        };
+        moves.push(mv);
+    }
+
+    Ok(Some(moves))
 }
 
 fn parse_limits(color: Color, tokens: &[&str]) -> Limits {
@@ -350,22 +443,23 @@ fn parse_limits(color: Color, tokens: &[&str]) -> Limits {
     let mut inc = None;
     let mut moves = None;
 
-    for chunk in tokens.chunks(2) {
+    for chunk in tokens.windows(2) {
         if let [name, value] = *chunk {
-            let Ok(value) = value.parse() else {
+            let Ok(value) = value.parse::<u64>() else {
                 continue;
             };
 
             match name {
-                "depth" if value > 0 => return Limits::Depth(value),
-                "movetime" if value > 0 => return Limits::Time(value as u64),
-                "nodes" if value > 0 => return Limits::Nodes(value as u64),
+                "depth" if value > 0 => return Limits::Depth(value as i32),
+                "movetime" if value > 0 => return Limits::Time(value),
+                "nodes" if value > 0 => return Limits::Nodes(value),
+                "mate" if value > 0 => return Limits::Mate(value),
 
                 "wtime" if Color::White == color => main = Some(value),
                 "btime" if Color::Black == color => main = Some(value),
                 "winc" if Color::White == color => inc = Some(value),
                 "binc" if Color::Black == color => inc = Some(value),
-                "movestogo" => moves = Some(value as u64),
+                "movestogo" => moves = Some(value),
 
                 _ => continue,
             }
@@ -376,11 +470,127 @@ fn parse_limits(color: Color, tokens: &[&str]) -> Limits {
         return Limits::Infinite;
     }
 
-    let main = main.unwrap_or_default().max(0) as u64;
-    let inc = inc.unwrap_or_default().max(0) as u64;
+    let main = main.unwrap_or_default();
+    let inc = inc.unwrap_or_default();
 
     match moves {
         Some(moves) => Limits::Cyclic(main, inc, moves),
         None => Limits::Fischer(main, inc),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_position_helper(tokens: &[&str]) -> Board {
+        let settings = Settings::default();
+        let mut board = Board::starting_position();
+
+        position(&mut board, &settings, tokens);
+        board.clone()
+    }
+
+    #[test]
+    fn test_position_startpos() {
+        let board = test_position_helper(&["startpos"]);
+        assert_eq!(board.to_fen(), "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+        let board = test_position_helper(&[]);
+        assert_eq!(board.to_fen(), "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+    }
+
+    #[test]
+    fn test_position_startpos_multiple_moves() {
+        let board = test_position_helper(&["moves", "e2e4", "e7e5", "g1f3"]);
+        assert_eq!(board.side_to_move(), Color::Black);
+        let fen = board.to_fen();
+        let fen_position = fen.split_whitespace().next().unwrap();
+        assert!(fen_position.contains("5N2"));
+    }
+
+    #[test]
+    fn test_position_fen_with_moves() {
+        let board = test_position_helper(&[
+            "fen",
+            "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR",
+            "b",
+            "KQkq",
+            "e3",
+            "0",
+            "1",
+            "moves",
+            "e7e5",
+        ]);
+        assert_eq!(board.side_to_move(), Color::White);
+    }
+
+    #[test]
+    fn test_position_empty_moves_list() {
+        let board = test_position_helper(&["moves"]);
+        assert_eq!(board.to_fen(), "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+    }
+
+    #[test]
+    fn test_position_invalid_move_ignored() {
+        let board = test_position_helper(&["moves", "e2e4", "invalid", "e7e5"]);
+        assert_eq!(board.side_to_move(), Color::White);
+    }
+
+    #[test]
+    fn test_position_long_move_sequence() {
+        let board = test_position_helper(&["moves", "e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6"]);
+        assert_eq!(board.side_to_move(), Color::White);
+    }
+
+    #[test]
+    fn test_position_castling() {
+        let board = test_position_helper(&[
+            "fen",
+            "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R",
+            "w",
+            "KQkq",
+            "-",
+            "0",
+            "1",
+            "moves",
+            "e1g1",
+        ]);
+        assert_eq!(board.side_to_move(), Color::Black);
+    }
+
+    #[test]
+    fn test_position_en_passant() {
+        let board = test_position_helper(&[
+            "fen",
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR",
+            "w",
+            "KQkq",
+            "f6",
+            "0",
+            "1",
+            "moves",
+            "e5f6",
+        ]);
+        assert_eq!(board.side_to_move(), Color::Black);
+    }
+
+    #[test]
+    fn test_position_promotion() {
+        let board = test_position_helper(&["fen", "8/P7/8/8/8/8/8/4K2k", "w", "-", "-", "0", "1", "moves", "a7a8q"]);
+        assert_eq!(board.side_to_move(), Color::Black);
+    }
+
+    #[test]
+    fn test_make_uci_move_invalid() {
+        let mut board = Board::starting_position();
+        let fen_before = board.to_fen();
+        make_uci_move(&mut board, "invalid_move");
+        assert_eq!(board.to_fen(), fen_before);
+    }
+
+    #[test]
+    fn test_position_moves_without_startpos_ignored() {
+        let board = test_position_helper(&["moves", "e2e4", "e7e5"]);
+        assert_eq!(board.to_fen(), "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2");
     }
 }

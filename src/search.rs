@@ -3,7 +3,9 @@ use std::sync::atomic::Ordering;
 use crate::{
     evaluation::correct_eval,
     movepick::{MovePicker, Stage},
-    thread::{RootMove, Status, ThreadData},
+    stack::Stack,
+    thread::{PlyArray, RootMove, Status, ThreadData},
+    time::Limits,
     transposition::{Bound, TtDepth},
     types::{
         ArrayVec, Color, MAX_PLY, Move, Piece, PieceType, Score, Square, draw, is_decisive, is_loss, is_valid, is_win,
@@ -52,30 +54,8 @@ impl NodeType for NonPV {
 
 pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
     td.completed_depth = 0;
-    td.stopped = false;
 
     td.pv_table.clear(0);
-    td.root_moves = td
-        .board
-        .generate_all_moves()
-        .iter()
-        .filter(|v| td.board.is_legal(v.mv))
-        .map(|v| RootMove { mv: v.mv, ..Default::default() })
-        .collect();
-
-    if td.root_moves.is_empty() {
-        return;
-    }
-
-    td.nnue.full_refresh(&td.board);
-
-    td.root_in_tb = false;
-    td.stop_probing_tb = false;
-
-    #[cfg(feature = "syzygy")]
-    if td.board.castling().raw() == 0 && td.board.occupancies().popcount() <= tb::size() {
-        tb::rank_rootmoves(td);
-    }
 
     td.multi_pv = td.multi_pv.min(td.root_moves.len());
 
@@ -84,12 +64,26 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
 
     let mut eval_stability = 0;
     let mut pv_stability = 0;
-    let mut best_move_changes = 0;
     let mut soft_stop_voted = false;
+
+    if td.root_moves.is_empty() {
+        if report == Report::Full {
+            td.print_uci_info(0);
+        }
+        return;
+    }
+
+    td.nnue.full_refresh(&td.board);
 
     // Iterative Deepening
     for depth in 1..MAX_PLY as i32 {
-        best_move_changes /= 2;
+        if td.id == 0
+            && let Limits::Depth(maximum) = td.time_manager.limits()
+            && depth > maximum
+        {
+            td.shared.status.set(Status::STOPPED);
+            break;
+        }
 
         td.sel_depth = 0;
         td.root_depth = depth;
@@ -102,7 +96,7 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
             rm.previous_score = rm.score;
         }
 
-        let mut delta = 13;
+        let mut delta = 23 - eval_stability.min(pv_stability).min(7);
         let mut reduction = 0;
 
         for index in 0..td.multi_pv {
@@ -119,7 +113,7 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
             }
 
             // Aspiration Windows
-            delta += average[td.pv_index] * average[td.pv_index] / 23660;
+            delta += average[td.pv_index] * average[td.pv_index] / 26394;
 
             let mut alpha = (average[td.pv_index] - delta).max(-Score::INFINITE);
             let mut beta = (average[td.pv_index] + delta).min(Score::INFINITE);
@@ -127,34 +121,39 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
             let best_avg = ((td.shared.best_stats[td.pv_index].load(Ordering::Acquire) & 0xffff) as i32 - 32768
                 + average[td.pv_index])
                 / 2;
-            td.optimism[td.board.side_to_move()] = 169 * best_avg / (best_avg.abs() + 187);
+            td.optimism[td.board.side_to_move()] = 113 * best_avg / (best_avg.abs() + 201);
             td.optimism[!td.board.side_to_move()] = -td.optimism[td.board.side_to_move()];
 
             loop {
-                td.stack = Default::default();
+                td.stack = Stack::new();
+                td.cutoff_count = PlyArray::default();
+                td.excluded = PlyArray::default();
                 td.root_delta = beta - alpha;
 
                 // Root Search
-                let score = search::<Root>(td, alpha, beta, (depth - reduction).max(1), false, 0);
+                let score = search::<Root>(td, alpha, beta, (depth - reduction).max(1), false, 0, 0);
 
                 td.root_moves[td.pv_index..td.pv_end].sort_by_key(|rm| std::cmp::Reverse(rm.score));
 
-                if td.stopped {
+                if td.shared.status.get() == Status::STOPPED {
                     break;
                 }
 
                 match score {
                     s if s <= alpha => {
-                        beta = (3 * alpha + beta) / 4;
                         alpha = (score - delta).max(-Score::INFINITE);
-                        reduction = 0;
-                        delta += 27 * delta / 128;
+                        beta = (alpha + delta).min(beta);
+                        delta += 26 * delta / 128;
                     }
                     s if s >= beta => {
                         alpha = (beta - delta).max(alpha);
                         beta = (score + delta).min(Score::INFINITE);
-                        reduction += 1;
-                        delta += 63 * delta / 128;
+                        if !is_decisive(score) {
+                            reduction += 1;
+                        } else {
+                            reduction = reduction.min(1)
+                        }
+                        delta += 60 * delta / 128;
                     }
                     _ => {
                         average[td.pv_index] = if average[td.pv_index] == Score::NONE {
@@ -180,22 +179,27 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
             }
         }
 
-        if td.stopped && td.completed_depth == 0 {
+        if td.shared.status.get() == Status::STOPPED && td.completed_depth == 0 {
+            // Keep a scored move from the partial iteration when available.
+            // Otherwise reuse a cached move in the eligible root group.
+            if td.root_moves[0].score == -Score::INFINITE
+                && let Some(entry) = td.shared.tt.read(td.board.hash(), td.board.halfmove_clock(), 0)
+                && let Some(index) = td
+                    .root_moves
+                    .iter()
+                    .take_while(|root| root.tb_rank == td.root_moves[0].tb_rank)
+                    .position(|root| root.mv == entry.mv)
+            {
+                td.root_moves.swap(0, index);
+            }
             break;
         }
 
-        if !td.stopped {
+        if td.shared.status.get() != Status::STOPPED {
             td.completed_depth = depth;
         }
 
-        if report == Report::Full
-            && !(is_loss(td.root_moves[0].display_score) && td.stopped)
-            && (td.stopped || td.pv_index + 1 == td.multi_pv || td.shared.nodes.aggregate() > 10_000_000)
-        {
-            td.print_uci_info(depth);
-        }
-
-        if (td.root_moves[0].score - average[td.pv_index]).abs() < 12 {
+        if (td.root_moves[0].score - average[0]).abs() < 12 {
             eval_stability += 1;
         } else {
             eval_stability = 0;
@@ -207,53 +211,99 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
             pv_stability = 0;
         }
 
-        best_move_changes += td.best_move_changes;
+        let last_score = last_best_rootmove.score;
 
-        if td.root_moves[0].score != -Score::INFINITE && is_loss(td.root_moves[0].score) && td.stopped {
+        let is_forgotten_mate = last_score != -Score::INFINITE
+            && is_decisive(last_score)
+            && (td.root_moves[0].score.abs() < last_score.abs()
+                || td.root_moves[0].upperbound
+                || td.root_moves[0].lowerbound);
+
+        let is_aborted_loss = td.shared.status.get() == Status::STOPPED
+            && td.root_moves[0].score != -Score::INFINITE
+            && is_loss(td.root_moves[0].score)
+            && !td.root_moves[0].upperbound
+            && !td.root_moves[0].lowerbound;
+
+        if is_aborted_loss || is_forgotten_mate {
             if let Some(pos) = td.root_moves.iter().position(|rm| rm.mv == last_best_rootmove.mv) {
                 td.root_moves.remove(pos);
                 td.root_moves.insert(0, last_best_rootmove.clone());
+                td.root_moves[0].upperbound = false;
+                td.root_moves[0].lowerbound = false;
+            } else if is_aborted_loss {
+                td.root_moves[0].lowerbound = true;
             }
-        } else {
+        } else if td.shared.status.get() != Status::STOPPED {
             last_best_rootmove = td.root_moves[0].clone();
         }
 
-        if td.stopped {
+        if report == Report::Full
+            && !(is_loss(td.root_moves[0].display_score) && td.shared.status.get() == Status::STOPPED)
+            && (td.shared.status.get() == Status::STOPPED
+                || td.pv_index + 1 == td.multi_pv
+                || td.shared.nodes.aggregate() > 10_000_000)
+        {
+            td.print_uci_info(depth);
+        }
+
+        if td.shared.status.get() == Status::STOPPED {
+            break;
+        }
+
+        if td.id == 0
+            && let Limits::Mate(moves) = td.time_manager.limits()
+            && Score::MATE - td.root_moves[0].score.abs() <= moves as i32 * 2
+        {
+            td.shared.status.set(Status::STOPPED);
             break;
         }
 
         let multiplier = || {
-            let nodes_factor = (2.7168 - 2.2669 * (td.root_moves[0].nodes as f32 / td.nodes() as f32)).max(0.5630_f32);
+            let nodes = {
+                let fraction = td.root_moves[0].nodes as f32 / td.nodes() as f32;
+                (3.1838 - 2.6554 * fraction).max(0.5460)
+            };
 
-            let pv_stability = (1.25 - 0.05 * pv_stability as f32).max(0.85);
+            let score_trend = {
+                let difference = (td.previous_best_score - td.root_moves[0].score) as f32;
+                (0.7426 + 0.0480 * difference).clamp(0.7214, 1.4031)
+            };
 
-            let eval_stability = (1.2 - 0.04 * eval_stability as f32).max(0.88);
+            let pv_stability = (1.2881 - 0.0440 * pv_stability as f32).max(0.7160);
 
-            let score_trend = (0.8 + 0.05 * (td.previous_best_score - td.root_moves[0].score) as f32).clamp(0.80, 1.45);
+            let eval_stability = (1.2664 - 0.0416 * eval_stability as f32).max(0.8642);
 
-            let best_move_stability = 1.0 + best_move_changes as f32 / 4.0;
+            let best_move_stability = 1.1500 + (0.2526 * td.best_move_changes as f32).ln_1p();
 
-            nodes_factor * pv_stability * eval_stability * score_trend * best_move_stability
+            nodes * pv_stability * eval_stability * score_trend * best_move_stability
         };
 
-        if td.time_manager.soft_limit(td, multiplier) {
-            if !soft_stop_voted {
-                soft_stop_voted = true;
+        if td.time_manager.use_time_management() {
+            if td.time_manager.soft_limit(td, multiplier) {
+                if !soft_stop_voted {
+                    soft_stop_voted = true;
 
-                let votes = td.shared.soft_stop_votes.fetch_add(1, Ordering::AcqRel) + 1;
-                let majority = (thread_count * 65).div_ceil(100);
-                if votes >= majority {
-                    td.shared.status.set(Status::STOPPED);
+                    let votes = td.shared.soft_stop_votes.fetch_add(1, Ordering::AcqRel) + 1;
+                    let majority = (thread_count * 65).div_ceil(100);
+                    if votes >= majority {
+                        td.shared.status.set(Status::STOPPED);
+                    }
                 }
+            } else if soft_stop_voted {
+                soft_stop_voted = false;
+                td.shared.soft_stop_votes.fetch_sub(1, Ordering::AcqRel);
             }
-        } else if soft_stop_voted {
-            soft_stop_voted = false;
-            td.shared.soft_stop_votes.fetch_sub(1, Ordering::AcqRel);
         }
 
         if td.shared.status.get() == Status::STOPPED {
-            td.stopped = true;
             break;
+        }
+    }
+
+    if matches!(td.time_manager.limits(), Limits::Infinite) {
+        while td.shared.status.get() != Status::STOPPED {
+            std::hint::spin_loop();
         }
     }
 
@@ -267,18 +317,21 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
 
 fn search<NODE: NodeType>(
     td: &mut ThreadData, mut alpha: i32, mut beta: i32, depth: i32, cut_node: bool, ply: isize,
+    last_critical_ply: isize,
 ) -> i32 {
     debug_assert!(ply as usize <= MAX_PLY);
     debug_assert!(-Score::INFINITE <= alpha && alpha < beta && beta <= Score::INFINITE);
+    debug_assert!(NODE::PV || alpha == beta - 1);
 
+    let stm = td.board.side_to_move();
     let in_check = td.board.in_check();
-    let excluded = td.stack[ply].excluded.is_some();
+    let excluded = td.excluded[ply].is_present();
 
     if !NODE::ROOT && NODE::PV {
         td.pv_table.clear(ply as usize);
     }
 
-    if td.stopped {
+    if td.shared.status.get() == Status::STOPPED {
         return Score::ZERO;
     }
 
@@ -287,8 +340,9 @@ fn search<NODE: NodeType>(
         return qsearch::<NODE>(td, alpha, beta, ply);
     }
 
-    if !NODE::ROOT && alpha < Score::ZERO && td.board.upcoming_repetition(ply as usize) {
-        alpha = draw(td);
+    let draw_score = draw(td);
+    if !NODE::ROOT && alpha < draw_score && td.board.upcoming_repetition(ply as usize) {
+        alpha = draw_score;
         if alpha >= beta {
             return alpha;
         }
@@ -298,8 +352,8 @@ fn search<NODE: NodeType>(
         td.sel_depth = td.sel_depth.max(ply as i32);
     }
 
-    if td.time_manager.check_time(td) {
-        td.stopped = true;
+    if td.id == 0 && td.time_manager.check_time(td) {
+        td.shared.status.set(Status::STOPPED);
         return Score::ZERO;
     }
 
@@ -329,13 +383,14 @@ fn search<NODE: NodeType>(
     let mut depth = depth.min(MAX_PLY as i32 - 1);
 
     let hash = td.board.hash();
-    let entry = td.shared.tt.read(hash, td.board.halfmove_clock(), ply);
+    let entry = td.shared.tt.read(hash, td.board.fiftymove_clock(), ply);
 
     let mut tt_depth = 0;
     let mut tt_move = Move::NULL;
     let mut tt_score = Score::NONE;
     let mut tt_bound = Bound::None;
     let mut tt_pv = NODE::PV;
+    let mut tt_was_pv = false;
 
     // Search early TT cutoff
     if let Some(entry) = &entry {
@@ -344,6 +399,7 @@ fn search<NODE: NodeType>(
         tt_score = entry.score;
         tt_bound = entry.bound;
         tt_pv |= entry.tt_pv;
+        tt_was_pv = entry.tt_pv;
 
         if !NODE::PV
             && !excluded
@@ -356,14 +412,14 @@ fn search<NODE: NodeType>(
             }
         {
             if tt_move.is_quiet() && tt_score >= beta && td.stack[ply - 1].move_count < 4 {
-                let quiet_bonus = (185 * depth - 81).min(1806);
-                let cont_bonus = (108 * depth - 56).min(1365);
+                let quiet_bonus = (190 * depth - 81).min(1691);
+                let cont_bonus = (96 * depth - 73).min(1206);
 
-                td.quiet_history.update(td.board.threats(), td.board.side_to_move(), tt_move, quiet_bonus);
+                td.quiet_history.update(td.board.all_threats(), stm, tt_move, quiet_bonus);
                 update_continuation_histories(td, ply, td.board.moved_piece(tt_move), tt_move.to(), cont_bonus);
             }
 
-            if td.board.halfmove_clock() < 90 {
+            if td.board.fiftymove_clock() < 90 {
                 return tt_score;
             }
         }
@@ -373,8 +429,8 @@ fn search<NODE: NodeType>(
     #[cfg(feature = "syzygy")]
     if !NODE::ROOT
         && !excluded
-        && !td.stop_probing_tb
-        && td.board.halfmove_clock() == 0
+        && !td.shared.stop_probing_tb.load(Ordering::Relaxed)
+        && td.board.fiftymove_clock() == 0
         && td.board.castling().raw() == 0
         && td.board.occupancies().popcount() <= tb::size()
         && let Some(outcome) = tb::probe(&td.board)
@@ -409,7 +465,7 @@ fn search<NODE: NodeType>(
     let correction_value = eval_correction(td, ply);
 
     let raw_eval;
-    let mut eval;
+    let eval;
 
     // Evaluation
     if in_check {
@@ -430,65 +486,52 @@ fn search<NODE: NodeType>(
 
     // Prefer the TT entry to tighten the evaluation when its bound aligns with
     // the current alpha-beta window; otherwise, retain the unbounded evaluation
-    let mut estimated_score = eval;
-
-    if !in_check
+    let estimated_score = if !in_check
         && !excluded
         && is_valid(tt_score)
         && match tt_bound {
             Bound::Upper => tt_score < eval,
             Bound::Lower => tt_score > eval,
             _ => true,
-        }
-    {
-        estimated_score = tt_score;
-    }
-
-    // Use the bounded TT entry score for evaluation when in check
-    if in_check
-        && !is_decisive(tt_score)
-        && is_valid(tt_score)
-        && match tt_bound {
-            Bound::Upper => tt_score <= alpha,
-            Bound::Lower => tt_score >= beta,
-            _ => true,
-        }
-    {
-        estimated_score = tt_score;
-        eval = tt_score;
-    }
+        } {
+        tt_score
+    } else {
+        eval
+    };
 
     td.stack[ply].eval = eval;
     td.stack[ply].tt_move = tt_move;
     td.stack[ply].tt_pv = tt_pv;
     td.stack[ply].reduction = 0;
     td.stack[ply].move_count = 0;
-    td.stack[ply + 2].cutoff_count = 0;
+    td.cutoff_count[ply + 2] = 0;
 
     // Quiet move ordering using eval difference
-    if !NODE::ROOT && !in_check && !excluded && td.stack[ply - 1].mv.is_quiet() && is_valid(td.stack[ply - 1].eval) {
-        let value = 819 * (-(eval + td.stack[ply - 1].eval)) / 128;
-        let bonus = value.clamp(-124, 312);
+    if !NODE::ROOT
+        && !in_check
+        && !excluded
+        && td.stack[ply - 1].mv.is_quiet()
+        && is_valid(td.stack[ply - 1].eval)
+        && (depth < 6 || entry.is_none())
+    {
+        let value = 812 * (-(eval + td.stack[ply - 1].eval)) / 128;
+        let bonus = value.clamp(-144, 324);
 
-        td.quiet_history.update(td.board.prior_threats(), !td.board.side_to_move(), td.stack[ply - 1].mv, bonus);
+        td.quiet_history.update(td.board.prior_threats(), !stm, td.stack[ply - 1].mv, bonus);
     }
 
     // Hindsight reductions
-    if !NODE::ROOT && !in_check && !excluded && td.stack[ply - 1].reduction >= 2247 && eval + td.stack[ply - 1].eval < 0
-    {
-        depth += 1;
-    }
+    if !NODE::ROOT && !in_check && !excluded && is_valid(td.stack[ply - 1].eval) {
+        let eval_delta = eval + td.stack[ply - 1].eval;
+        let reduction = td.stack[ply - 1].reduction;
 
-    if !NODE::ROOT
-        && !tt_pv
-        && !in_check
-        && !excluded
-        && depth >= 2
-        && td.stack[ply - 1].reduction > 0
-        && is_valid(td.stack[ply - 1].eval)
-        && eval + td.stack[ply - 1].eval > 59
-    {
-        depth -= 1;
+        if reduction >= 2249 && eval_delta < 0 {
+            depth += 1;
+        }
+
+        if !tt_pv && depth >= 2 && reduction > 0 && eval_delta > 57 {
+            depth -= 1;
+        }
     }
 
     let potential_singularity = depth >= 5 + tt_pv as i32
@@ -497,35 +540,45 @@ fn search<NODE: NodeType>(
         && is_valid(tt_score)
         && !is_decisive(tt_score);
 
-    let mut improvement = 0;
-
-    if is_valid(td.stack[ply - 2].eval) && !in_check {
-        improvement = eval - td.stack[ply - 2].eval;
-    } else if is_valid(td.stack[ply - 4].eval) && !in_check {
-        improvement = eval - td.stack[ply - 4].eval;
-    }
+    let improvement = if in_check {
+        0
+    } else if is_valid(td.stack[ply - 2].eval) {
+        eval - td.stack[ply - 2].eval
+    } else if is_valid(td.stack[ply - 4].eval) {
+        eval - td.stack[ply - 4].eval
+    } else {
+        0
+    };
 
     let improving = improvement > 0;
 
     // Razoring
-    if !NODE::PV && !in_check && estimated_score < alpha - 299 - 252 * depth * depth && alpha < 2048 {
+    if !NODE::PV
+        && !in_check
+        && estimated_score < alpha - 237 - 254 * depth * depth
+        && alpha < 2048
+        && !tt_move.is_quiet()
+        && tt_bound != Bound::Lower
+    {
         return qsearch::<NonPV>(td, alpha, beta, ply);
     }
 
     // Reverse Futility Pruning (RFP)
     if !tt_pv
+        && !in_check
         && !excluded
-        && is_valid(estimated_score)
-        && estimated_score >= beta
         && estimated_score
-            >= beta + 1125 * depth * depth / 128 + 26 * depth - (77 * improving as i32)
-                + 519 * correction_value.abs() / 1024
-                + 32 * (depth == 1) as i32
-                - 64 * ((td.board.threats() & td.board.us()).is_empty() && !td.board.in_check()) as i32
+            >= beta
+                + (1140 * depth * depth / 128 - 120 * improvement / 1024
+                    + 22 * depth
+                    + 669 * correction_value.abs() / 1024
+                    - 54 * (td.board.all_threats() & td.board.colors(stm)).is_empty() as i32
+                    - 19)
+                    .max(2)
         && !is_loss(beta)
         && !is_win(estimated_score)
     {
-        return beta + (estimated_score - beta) / 3;
+        return lerp(estimated_score, beta, 0.6945);
     }
 
     // Null Move Pruning (NMP)
@@ -533,47 +586,61 @@ fn search<NODE: NodeType>(
         && !in_check
         && !excluded
         && !potential_singularity
-        && estimated_score >= beta
-        && estimated_score >= eval
-        && eval >= beta - 9 * depth + 126 * tt_pv as i32 - 128 * improvement / 1024 + 286
+        && estimated_score
+            >= beta
+                + (-9 * depth + 110 * tt_pv as i32
+                    - 94 * improvement / 1024
+                    - 21 * (td.cutoff_count[ply + 1] < 2) as i32
+                    + 337)
+                    .max(2)
         && ply as i32 >= td.nmp_min_ply
-        && td.stack[ply - 1].mv.is_some()
-        && td.board.has_non_pawns()
+        && td.board.material() > 491
         && !is_loss(beta)
+        && !is_win(estimated_score)
         && !(tt_bound == Bound::Lower
-            && tt_move.is_some()
             && tt_move.is_capture()
             && td.board.piece_on(tt_move.to()).value() >= PieceType::Knight.value())
     {
         debug_assert_ne!(td.stack[ply - 1].mv, Move::NULL);
 
-        let r = (5154 + 271 * depth + 535 * (estimated_score - beta).clamp(0, 1073) / 128) / 1024;
+        let r =
+            (4407 + 917 * improving as i32 + 265 * depth + 477 * (estimated_score - beta).clamp(0, 1187) / 128) / 1024;
 
         td.stack[ply].conthist = td.stack.sentinel().conthist;
         td.stack[ply].contcorrhist = td.stack.sentinel().contcorrhist;
         td.stack[ply].piece = Piece::None;
         td.stack[ply].mv = Move::NULL;
+        td.stack[ply].laterality = 0;
 
         td.board.make_null_move();
+        td.shared.tt.prefetch(td.board.hash());
 
-        let score = -search::<NonPV>(td, -beta, -beta + 1, depth - r, false, ply + 1);
+        let bound = if is_valid(tt_score) && beta > tt_score && tt_bound == Bound::Lower && depth - 2 <= tt_depth {
+            tt_score
+        } else {
+            beta
+        };
+
+        let score = -search::<NonPV>(td, -bound, -bound + 1, depth - r, false, ply + 1, ply + 1);
 
         td.board.undo_null_move();
 
-        if td.stopped {
+        if td.shared.status.get() == Status::STOPPED {
             return Score::ZERO;
         }
 
-        if score >= beta && !is_win(score) {
-            if td.nmp_min_ply > 0 || depth < 16 {
+        if score >= bound && !is_win(score) && !is_loss(score) {
+            if (td.nmp_min_ply > 0 || depth < 16) && score >= beta {
                 return score;
             }
 
-            td.nmp_min_ply = ply as i32 + 3 * (depth - r) / 4;
-            let verified_score = search::<NonPV>(td, beta - 1, beta, depth - r, false, ply);
+            let reduced_depth = if score < beta { depth / 2 } else { depth - r };
+
+            td.nmp_min_ply = ply as i32 + 3 * reduced_depth / 4;
+            let verified_score = search::<NonPV>(td, beta - 1, beta, reduced_depth, false, ply, last_critical_ply);
             td.nmp_min_ply = 0;
 
-            if td.stopped {
+            if td.shared.status.get() == Status::STOPPED {
                 return Score::ZERO;
             }
 
@@ -584,39 +651,55 @@ fn search<NODE: NodeType>(
     }
 
     // ProbCut
-    let mut probcut_beta = beta + 269 - 72 * improving as i32;
+    let mut probcut_beta = beta + 254 - 85 * improving as i32;
 
     if cut_node
-        && !is_decisive(beta)
-        && (!is_valid(tt_score) || tt_score >= probcut_beta && !is_decisive(tt_score))
+        && !is_win(beta)
+        && if is_valid(tt_score) { tt_score >= probcut_beta && !is_decisive(tt_score) } else { eval >= beta }
         && !tt_move.is_quiet()
     {
-        let mut move_picker = MovePicker::new_probcut(probcut_beta - eval);
+        let mut move_picker = MovePicker::new(Move::NULL, Some(probcut_beta - eval));
 
         while let Some(mv) = move_picker.next::<NODE>(td, true, ply) {
             if move_picker.stage() == Stage::BadNoisy {
                 break;
             }
 
-            if mv == td.stack[ply].excluded || !td.board.is_legal(mv) {
+            if mv == td.excluded[ply] {
                 continue;
             }
 
-            make_move(td, ply, mv);
+            make_move(td, ply, mv, 0);
 
             let mut score = -qsearch::<NonPV>(td, -probcut_beta, -probcut_beta + 1, ply + 1);
 
-            let base_depth = (depth - 4).max(0);
-            let mut probcut_depth = (base_depth - (score - probcut_beta) / 295).clamp(0, base_depth);
+            let base_depth = (depth - 4 - improving as i32).max(0);
+            let mut probcut_depth = (base_depth - (score - probcut_beta) / 319).clamp(0, base_depth);
 
             if score >= probcut_beta && probcut_depth > 0 {
-                let adjusted_beta = (probcut_beta + 282 * (base_depth - probcut_depth)).min(Score::INFINITE);
+                let adjusted_beta = (probcut_beta + 197 * (base_depth - probcut_depth)).min(Score::INFINITE);
 
-                score = -search::<NonPV>(td, -adjusted_beta, -adjusted_beta + 1, probcut_depth, false, ply + 1);
+                score = -search::<NonPV>(
+                    td,
+                    -adjusted_beta,
+                    -adjusted_beta + 1,
+                    probcut_depth,
+                    false,
+                    ply + 1,
+                    last_critical_ply,
+                );
 
                 if score < adjusted_beta && probcut_beta < adjusted_beta {
                     probcut_depth = base_depth;
-                    score = -search::<NonPV>(td, -probcut_beta, -probcut_beta + 1, probcut_depth, false, ply + 1);
+                    score = -search::<NonPV>(
+                        td,
+                        -probcut_beta,
+                        -probcut_beta + 1,
+                        probcut_depth,
+                        false,
+                        ply + 1,
+                        last_critical_ply,
+                    );
                 } else {
                     probcut_beta = adjusted_beta;
                 }
@@ -624,58 +707,69 @@ fn search<NODE: NodeType>(
 
             undo_move(td, mv);
 
-            if td.stopped {
+            if td.shared.status.get() == Status::STOPPED {
                 return Score::ZERO;
             }
 
             if score >= probcut_beta {
                 td.shared.tt.write(hash, probcut_depth + 1, raw_eval, score, Bound::Lower, mv, ply, tt_pv, false);
 
-                if !is_decisive(score) {
-                    return score - (probcut_beta - beta);
+                if is_decisive(score) {
+                    return score;
                 }
+                return lerp(score, beta, 0.2695);
             }
         }
     }
 
     // Singular Extensions (SE)
     let mut extension = 0;
+    let mut singular_score = Score::NONE;
 
-    if !NODE::ROOT && !excluded && potential_singularity && ply < 2 * td.root_depth as isize {
+    if !NODE::ROOT && !excluded && potential_singularity {
         debug_assert!(is_valid(tt_score));
 
-        let singular_beta = tt_score - depth - depth * (tt_pv && !NODE::PV) as i32;
+        let singular_margin = if tt_bound == Bound::Exact { (depth as u32).div_ceil(4) as i32 } else { depth }
+            + depth * (tt_pv && !NODE::PV) as i32;
+        let singular_beta = tt_score - singular_margin;
         let singular_depth = (depth - 1) / 2;
 
-        td.stack[ply].excluded = tt_move;
-        let score = search::<NonPV>(td, singular_beta - 1, singular_beta, singular_depth, cut_node, ply);
-        td.stack[ply].excluded = Move::NULL;
+        td.excluded[ply] = tt_move;
+        td.stack[ply].mv = Move::NULL;
+        singular_score = search::<NonPV>(td, singular_beta - 1, singular_beta, singular_depth, cut_node, ply, ply);
+        td.excluded[ply] = Move::NULL;
+        td.stack[ply].tt_pv = tt_pv;
 
-        if td.stopped {
+        if td.shared.status.get() == Status::STOPPED {
             return Score::ZERO;
         }
 
-        if score < singular_beta {
-            let double_margin =
-                200 * NODE::PV as i32 - 16 * tt_move.is_quiet() as i32 - 16 * correction_value.abs() / 128;
-            let triple_margin =
-                288 * NODE::PV as i32 - 16 * tt_move.is_quiet() as i32 - 16 * correction_value.abs() / 128 + 32;
+        if singular_score < singular_beta {
+            let double_margin = 195 * NODE::PV as i32 + 48 * (NODE::PV && !tt_was_pv) as i32
+                - 16 * tt_move.is_quiet() as i32
+                - 16 * correction_value.abs() / 128;
+            let triple_margin = 230 * NODE::PV as i32 + 56 * (NODE::PV && !tt_was_pv) as i32
+                - 19 * tt_move.is_quiet() as i32
+                - 15 * correction_value.abs() / 128
+                + 36;
 
             extension = 1;
-            extension += (score < singular_beta - double_margin) as i32;
-            extension += (score < singular_beta - triple_margin) as i32;
+            extension += (singular_score < singular_beta - double_margin) as i32;
+            extension += (singular_score < singular_beta - triple_margin) as i32;
         }
         // Multi-Cut
-        else if score >= beta && !is_decisive(score) {
-            return (score * singular_depth + beta) / (singular_depth + 1);
+        else if singular_score >= beta && !is_decisive(singular_score) {
+            return lerp(singular_score, beta, 0.4027);
+        } else if singular_score > tt_score && td.stack[ply].mv != Move::NULL {
+            tt_move = Move::NULL;
         }
         // Negative Extensions
-        else if tt_score >= beta {
-            extension = -2;
-        } else if cut_node {
-            extension = -2;
+        else if tt_score >= beta || cut_node {
+            extension = -3;
         }
-    } else if NODE::PV && tt_move.is_noisy() && tt_move.to() == td.board.recapture_square() {
+    }
+    // Low Depth Singular Extensions (LDSE)
+    else if depth <= 7 && !in_check && cut_node && estimated_score <= alpha - 25 {
         extension = 1;
     }
 
@@ -686,13 +780,13 @@ fn search<NODE: NodeType>(
     let mut noisy_moves = ArrayVec::<Move, 32>::new();
 
     let mut move_count = 0;
-    let mut move_picker = MovePicker::new(tt_move);
+    let mut move_picker = MovePicker::new(tt_move, None);
     let mut skip_quiets = false;
     let mut current_search_count = 0;
-    let mut alpha_raises = 0;
+    let mut tt_move_score = Score::NONE;
 
     while let Some(mv) = move_picker.next::<NODE>(td, skip_quiets, ply) {
-        if mv == td.stack[ply].excluded || !td.board.is_legal(mv) {
+        if mv == td.excluded[ply] {
             continue;
         }
 
@@ -700,37 +794,42 @@ fn search<NODE: NodeType>(
             continue;
         }
 
-        move_count += 1;
         current_search_count = 0;
-        td.stack[ply].move_count = move_count;
+
+        move_count += 1;
 
         let is_quiet = mv.is_quiet();
+        let is_direct_check = td.board.is_direct_check(mv);
 
         let history = if is_quiet {
-            td.quiet_history.get(td.board.threats(), td.board.side_to_move(), mv)
-                + td.conthist(ply, 1, mv)
-                + td.conthist(ply, 2, mv)
+            td.quiet_history.get(td.board.all_threats(), stm, mv) + td.conthist(ply, 1, mv) + td.conthist(ply, 2, mv)
         } else {
-            let captured = td.board.piece_on(mv.to()).piece_type();
-            td.noisy_history.get(td.board.threats(), td.board.moved_piece(mv), mv.to(), captured)
+            let captured_type = td.board.type_on(mv.to());
+            td.noisy_history.get(td.board.all_threats(), td.board.moved_piece(mv), mv.to(), captured_type)
         };
 
         if !NODE::ROOT && !is_loss(best_score) {
             // Late Move Pruning (LMP)
-            skip_quiets |= !in_check
-                && move_count >= {
-                    let adjust = improvement.clamp(-100, 218);
-                    let factor0 = 2515 + 130 * adjust / 16;
-                    let factor1 = 946 + 79 * adjust / 16;
-
-                    (factor0 + factor1 * depth * depth) / 1024
-                };
+            if !in_check
+                && !is_direct_check
+                && is_quiet
+                && !is_win(beta)
+                && move_count >= (2818 + 78 * improvement / 16 + 1351 * depth * depth + 74 * history / 1024) / 1024
+            {
+                skip_quiets = true;
+                continue;
+            }
 
             // Futility Pruning (FP)
-            let futility_value = eval + 88 * depth + 63 * history / 1024 + 88 * (eval >= alpha) as i32 - 114;
+            let futility_value = eval
+                + 79 * depth
+                + 55 * history / 1024
+                + 77 * (eval >= beta) as i32
+                + 555 * correction_value.abs() / 1024
+                - 127;
 
-            if !in_check && is_quiet && depth < 14 && futility_value <= alpha && !td.board.is_direct_check(mv) {
-                if !is_decisive(best_score) && best_score <= futility_value {
+            if !in_check && !is_direct_check && is_quiet && depth < 14 && futility_value <= alpha {
+                if !is_decisive(best_score) && best_score < futility_value {
                     best_score = futility_value;
                 }
                 skip_quiets = true;
@@ -738,178 +837,192 @@ fn search<NODE: NodeType>(
             }
 
             // Bad Noisy Futility Pruning (BNFP)
-            let noisy_futility_value =
-                eval + 71 * depth + 69 * history / 1024 + 81 * td.board.piece_on(mv.to()).value() / 1024 + 25;
+            let noisy_futility_value = eval + 84 * depth + 82 * history / 1024 + 24;
 
             if !in_check
-                && depth < 12
+                && !is_direct_check
+                && depth < 11
                 && move_picker.stage() == Stage::BadNoisy
                 && noisy_futility_value <= alpha
-                && !td.board.is_direct_check(mv)
             {
-                if !is_decisive(best_score) && best_score <= noisy_futility_value {
+                if !is_decisive(best_score) && best_score < noisy_futility_value {
                     best_score = noisy_futility_value;
                 }
                 break;
             }
 
+            // History Pruning (HP)
+            if !in_check && is_quiet && depth < 5 && history < -948 * depth {
+                continue;
+            }
+
             // Static Exchange Evaluation Pruning (SEE Pruning)
             let threshold = if is_quiet {
-                (-16 * depth * depth + 52 * depth - 21 * history / 1024 + 22).min(0)
+                (-12 * depth * depth + 56 * depth - 27 * history / 1024 + 27).min(0)
             } else {
-                (-8 * depth * depth - 36 * depth - 32 * history / 1024 + 11).min(0)
+                (-7 * depth * depth - 36 * depth - 39 * history / 1024 + 14).min(0)
             };
 
-            if !td.board.see(mv, threshold) {
+            if !in_check && !td.board.see(mv, threshold) {
                 continue;
             }
         }
 
         let initial_nodes = td.nodes();
 
-        make_move(td, ply, mv);
+        make_move(td, ply, mv, move_count);
 
-        let mut new_depth = if move_count == 1 { depth + extension - 1 } else { depth + (extension > 0) as i32 - 1 };
-
+        let mut new_depth = depth - 1 + if move_count == 1 { extension } else { 0 };
         let mut score = Score::ZERO;
 
         // Late Move Reductions (LMR)
         if depth >= 2 && move_count >= 2 {
-            let mut reduction = 250 * (move_count.ilog2() * depth.ilog2()) as i32;
+            let mut reduction = 269 * depth.ilog2() as i32;
 
-            reduction -= 65 * move_count;
-            reduction -= 3183 * correction_value.abs() / 1024;
-            reduction += 1300 * alpha_raises;
+            reduction -= (425 * improvement / 128).clamp(-241, 1155);
+            reduction -= 3417 * correction_value.abs() / 1024;
+
+            reduction += 1412 * (bound == Bound::Exact) as i32;
+
+            reduction += 464 * (is_valid(tt_score) && tt_score <= alpha) as i32;
+            reduction += 326 * (is_valid(tt_score) && tt_depth < depth) as i32;
+            reduction += 1024 * is_win(beta) as i32;
 
             if is_quiet {
-                reduction += 1972;
-                reduction -= 154 * history / 1024;
+                reduction += 2432;
+                reduction -= 179 * history / 1024;
+                reduction += 418 * ((alpha - estimated_score).clamp(-65, 91)) / 128;
             } else {
-                reduction += 1452;
-                reduction -= 109 * history / 1024;
+                reduction += 1687;
+                reduction -= 130 * history / 1024;
             }
 
+            reduction -= 128 * (ply - last_critical_ply).min(8) as i32;
+
             if NODE::PV {
-                reduction -= 411 + 421 * (beta - alpha) / td.root_delta;
+                reduction -= 519 + 437 * (beta - alpha) / td.root_delta;
+            } else {
+                reduction -= 96 - 32 * td.stack[ply].laterality;
             }
 
             if tt_pv {
-                reduction -= 371;
-                reduction -= 656 * (is_valid(tt_score) && tt_score > alpha) as i32;
-                reduction -= 824 * (is_valid(tt_score) && tt_depth >= depth) as i32;
-            }
-
-            if mv.is_noisy() && mv.to() == td.board.recapture_square() {
-                reduction -= 910;
-            }
-
-            if !tt_pv && cut_node {
-                reduction += 1762;
-                reduction += 2116 * tt_move.is_null() as i32;
-            }
-
-            if !improving {
-                reduction += (438 - 279 * improvement / 128).min(1288);
+                reduction -= 333;
+                reduction -= 611 * (is_valid(tt_score) && tt_score > alpha) as i32;
+                reduction -= 685 * (is_valid(tt_score) && tt_depth >= depth) as i32;
+            } else if cut_node {
+                reduction += 1852;
+                reduction += 2204 * tt_move.is_null() as i32;
             }
 
             if td.board.in_check() {
-                reduction -= 966;
+                reduction -= 955;
             }
 
-            if td.stack[ply + 1].cutoff_count > 2 {
-                reduction += 1604;
+            if td.cutoff_count[ply + 1] > 2 {
+                reduction += 1151;
+                reduction += 400 * (!NODE::PV && !cut_node) as i32;
             }
 
-            if is_valid(tt_score) && tt_score < alpha {
-                reduction += 600;
+            if is_valid(tt_move_score) && is_valid(singular_score) {
+                let margin = tt_move_score - singular_score;
+                reduction += (496 * (margin - 185) / 128).clamp(0, 2021);
             }
 
-            if !NODE::PV && td.stack[ply - 1].reduction > reduction + 512 {
-                reduction += 128;
+            if !NODE::PV && td.stack[ply - 1].reduction > reduction + 414 {
+                reduction += 136;
             }
 
-            let lmr_extension = reduction < -3072 && move_count <= 3;
+            reduction += ((td.nodes() + td.id as u64 * 27) % 128) as i32 - 59;
 
-            let reduced_depth =
-                (new_depth - reduction / 1024).clamp(1, new_depth + 1 + lmr_extension as i32) + 2 * NODE::PV as i32;
+            let reduced_depth = (new_depth - reduction / 1024).clamp(1, new_depth + 2) + 2 * NODE::PV as i32;
 
             td.stack[ply].reduction = reduction;
-            score = -search::<NonPV>(td, -alpha - 1, -alpha, reduced_depth, true, ply + 1);
+            score = -search::<NonPV>(td, -alpha - 1, -alpha, reduced_depth, true, ply + 1, ply + 1);
             td.stack[ply].reduction = 0;
             current_search_count += 1;
 
             if score > alpha {
                 if !NODE::ROOT {
-                    new_depth += (score > best_score + 50 + 4 * reduced_depth) as i32;
-                    new_depth -= (score < best_score + 5 + reduced_depth) as i32;
+                    new_depth += (score > best_score + 57) as i32;
+                    new_depth -= (score < best_score + 9) as i32;
                 }
 
                 if new_depth > reduced_depth {
-                    score = -search::<NonPV>(td, -alpha - 1, -alpha, new_depth, !cut_node, ply + 1);
+                    score = -search::<NonPV>(td, -alpha - 1, -alpha, new_depth, !cut_node, ply + 1, last_critical_ply);
                     current_search_count += 1;
                 }
             }
         }
         // Full Depth Search (FDS)
-        else if !NODE::PV || move_count > 1 {
-            let mut reduction = 238 * (move_count.ilog2() * depth.ilog2()) as i32;
+        else if !NODE::PV || move_count >= 2 {
+            let mut reduction = 207 * depth.ilog2() as i32;
 
-            reduction -= 57 * move_count;
-            reduction -= 2513 * correction_value.abs() / 1024;
+            reduction -= (366 * improvement / 128).clamp(-206, 1370);
+            reduction -= 2255 * correction_value.abs() / 1024;
 
             if is_quiet {
-                reduction += 1427;
-                reduction -= 158 * history / 1024;
+                reduction += 1468;
+                reduction -= 118 * history / 1024;
             } else {
-                reduction += 1098;
-                reduction -= 65 * history / 1024;
+                reduction += 940;
+                reduction -= 63 * history / 1024;
             }
 
             if tt_pv {
-                reduction -= 897;
-                reduction -= 1127 * (is_valid(tt_score) && tt_depth >= depth) as i32;
+                reduction -= 844;
+                reduction -= 1129 * (is_valid(tt_score) && tt_depth >= depth) as i32;
+            } else if cut_node {
+                reduction += 1260;
+                reduction += 2168 * tt_move.is_null() as i32;
             }
 
-            if !tt_pv && cut_node {
-                reduction += 1450;
-                reduction += 2200 * tt_move.is_null() as i32;
+            if td.cutoff_count[ply + 1] > 2 {
+                reduction += 1394;
+                reduction += 258 * (!NODE::PV && !cut_node) as i32;
             }
 
-            if !improving {
-                reduction += (454 - 254 * improvement / 128).min(1368);
-            }
-
-            if td.stack[ply + 1].cutoff_count > 2 {
-                reduction += 1452;
+            if is_valid(tt_move_score) && is_valid(singular_score) {
+                let margin = tt_move_score - singular_score;
+                reduction += (351 * (margin - 188) / 128).clamp(0, 2167);
             }
 
             if mv == tt_move {
-                reduction -= 3316;
+                reduction -= 3002;
             }
 
-            if !NODE::PV && td.stack[ply - 1].reduction > reduction + 512 {
-                reduction += 128;
+            if td.stack[ply - 1].reduction > reduction + 590 {
+                reduction += 130;
             }
 
-            let reduced_depth = new_depth - (reduction >= 3072) as i32 - (reduction >= 5687 && new_depth >= 3) as i32;
+            reduction += ((td.nodes() + td.id as u64 * 26) % 128) as i32 - 56;
 
-            score = -search::<NonPV>(td, -alpha - 1, -alpha, reduced_depth, !cut_node, ply + 1);
+            let reduced_depth = new_depth - (reduction >= 2621) as i32 - (reduction >= 5579) as i32;
+
+            score = -search::<NonPV>(
+                td,
+                -alpha - 1,
+                -alpha,
+                reduced_depth,
+                !cut_node,
+                ply + 1,
+                if move_count == 1 { last_critical_ply } else { ply + 1 },
+            );
             current_search_count += 1;
         }
 
         // Principal Variation Search (PVS)
         if NODE::PV && (move_count == 1 || score > alpha) {
-            if mv == tt_move && tt_depth > 1 && td.root_depth > 8 {
+            if mv == tt_move && tt_depth > 1 {
                 new_depth = new_depth.max(1);
             }
 
-            score = -search::<PV>(td, -beta, -alpha, new_depth, false, ply + 1);
+            score = -search::<PV>(td, -beta, -alpha, new_depth, false, ply + 1, last_critical_ply);
             current_search_count += 1;
         }
 
         undo_move(td, mv);
 
-        if td.stopped {
+        if td.shared.status.get() == Status::STOPPED {
             return Score::ZERO;
         }
 
@@ -920,6 +1033,8 @@ fn search<NODE: NodeType>(
             root_move.nodes += current_nodes - initial_nodes;
 
             if move_count == 1 || score > alpha {
+                root_move.upperbound = false;
+                root_move.lowerbound = false;
                 match score {
                     v if v <= alpha => {
                         root_move.display_score = alpha;
@@ -931,15 +1046,12 @@ fn search<NODE: NodeType>(
                     }
                     _ => {
                         root_move.display_score = score;
-                        root_move.upperbound = false;
-                        root_move.lowerbound = false;
                     }
                 }
 
                 root_move.score = score;
                 root_move.sel_depth = td.sel_depth;
-                root_move.pv.clear();
-                root_move.pv.extend_from_slice(td.pv_table.line(1));
+                root_move.pv.commit_from_pv(&td.pv_table, 1);
 
                 if move_count > 1 && td.pv_index == 0 {
                     td.best_move_changes += 1;
@@ -947,6 +1059,10 @@ fn search<NODE: NodeType>(
             } else {
                 root_move.score = -Score::INFINITE;
             }
+        }
+
+        if mv == tt_move {
+            tt_move_score = score;
         }
 
         if score > best_score {
@@ -962,14 +1078,14 @@ fn search<NODE: NodeType>(
 
                 if score >= beta {
                     bound = Bound::Lower;
-                    td.stack[ply].cutoff_count += 1;
+                    td.cutoff_count[ply] += 1;
                     break;
                 }
 
                 alpha = score;
 
-                if !is_decisive(score) {
-                    alpha_raises += 1;
+                if !(NODE::ROOT && td.pv_index > 0) && mv != tt_move {
+                    td.shared.tt.write(hash, depth, raw_eval, score, Bound::Lower, mv, ply, true, false);
                 }
             }
         }
@@ -991,88 +1107,98 @@ fn search<NODE: NodeType>(
         return if in_check { mated_in(ply) } else { draw(td) };
     }
 
-    if best_move.is_some() {
-        let noisy_bonus = (106 * depth).min(808) - 54 - 80 * cut_node as i32;
-        let noisy_malus = (164 * depth).min(1329) - 52 - 23 * noisy_moves.len() as i32;
+    if best_move.is_present() {
+        let noisy_bonus = (96 * depth).min(885) - 43 - 87 * cut_node as i32;
+        let noisy_malus = (175 * depth).min(1252) - 58 - 16 * noisy_moves.len() as i32;
 
-        let quiet_bonus = (172 * depth).min(1459) - 78 - 54 * cut_node as i32;
-        let quiet_malus = (144 * depth).min(1064) - 45 - 39 * quiet_moves.len() as i32;
+        let quiet_bonus = (184 * depth).min(1742) - 72 - 42 * cut_node as i32;
+        let quiet_malus = (171 * depth).min(1099) - 46 - 31 * quiet_moves.len() as i32;
 
-        let cont_bonus = (108 * depth).min(977) - 67 - 52 * cut_node as i32;
-        let cont_malus = (352 * depth).min(868) - 47 - 19 * quiet_moves.len() as i32;
+        let cont_bonus = (97 * depth).min(1098) - 74 - 48 * cut_node as i32;
+        let cont_malus = (414 * depth).min(949) - 49 - 17 * quiet_moves.len() as i32;
 
         if best_move.is_noisy() {
             td.noisy_history.update(
-                td.board.threats(),
+                td.board.all_threats(),
                 td.board.moved_piece(best_move),
                 best_move.to(),
-                td.board.piece_on(best_move.to()).piece_type(),
+                td.board.type_on(best_move.to()),
                 noisy_bonus,
             );
         } else {
-            td.quiet_history.update(td.board.threats(), td.board.side_to_move(), best_move, quiet_bonus);
+            td.quiet_history.update(td.board.all_threats(), stm, best_move, quiet_bonus);
+            td.pawn_history.update(td.board.pawn_key(), td.board.moved_piece(best_move), best_move.to(), quiet_bonus);
             update_continuation_histories(td, ply, td.board.moved_piece(best_move), best_move.to(), cont_bonus);
 
-            for &mv in quiet_moves.iter() {
-                td.quiet_history.update(td.board.threats(), td.board.side_to_move(), mv, -quiet_malus);
-                update_continuation_histories(td, ply, td.board.moved_piece(mv), mv.to(), -cont_malus);
+            for (i, &mv) in quiet_moves.iter().enumerate() {
+                let denom = 1024 + 45 * i as i32;
+                let scale = 1024_i32 * 1024 / (denom * denom / 1024);
+                td.quiet_history.update(td.board.all_threats(), stm, mv, -quiet_malus * scale / 1024);
+                td.pawn_history.update(
+                    td.board.pawn_key(),
+                    td.board.moved_piece(mv),
+                    mv.to(),
+                    -quiet_malus * scale / 1024,
+                );
+                update_continuation_histories(td, ply, td.board.moved_piece(mv), mv.to(), -cont_malus * scale / 1024);
             }
         }
 
         for &mv in noisy_moves.iter() {
-            let captured = td.board.piece_on(mv.to()).piece_type();
-            td.noisy_history.update(td.board.threats(), td.board.moved_piece(mv), mv.to(), captured, -noisy_malus);
+            let captured_type = td.board.type_on(mv.to());
+            td.noisy_history.update(
+                td.board.all_threats(),
+                td.board.moved_piece(mv),
+                mv.to(),
+                captured_type,
+                -noisy_malus,
+            );
         }
 
         if !NODE::ROOT && td.stack[ply - 1].mv.is_quiet() && td.stack[ply - 1].move_count < 2 {
-            let malus = (86 * depth - 60).min(771);
+            let malus = (93 * depth - 52).min(935);
             update_continuation_histories(td, ply - 1, td.stack[ply - 1].piece, td.stack[ply - 1].mv.to(), -malus);
         }
 
         if current_search_count > 1 && best_move.is_quiet() && best_score >= beta {
-            let bonus = (201 * depth - 86).min(1634);
+            let bonus = (233 * depth - 86).min(1550);
             update_continuation_histories(td, ply, td.stack[ply].piece, best_move.to(), bonus);
         }
     }
 
-    if !NODE::ROOT && bound == Bound::Upper {
-        let pcm_move = td.stack[ply - 1].mv;
-        if pcm_move.is_quiet() {
-            let mut factor = 95;
-            factor += 156 * (depth > 5) as i32;
-            factor += 215 * (td.stack[ply - 1].move_count > 8) as i32;
-            factor += 113 * (pcm_move == td.stack[ply - 1].tt_move) as i32;
-            factor += 156 * (!in_check && best_score <= eval.min(raw_eval) - 96) as i32;
-            factor += 317 * (is_valid(td.stack[ply - 1].eval) && best_score <= -td.stack[ply - 1].eval - 120) as i32;
+    if !NODE::ROOT && bound == Bound::Upper && (cut_node || NODE::PV) {
+        let prior_move = td.stack[ply - 1].mv;
+        if prior_move.is_quiet() {
+            let factor = 88
+                + (17 * td.stack[ply - 1].move_count as i32).min(229)
+                + 110 * (prior_move == td.stack[ply - 1].tt_move) as i32
+                + 144 * (!in_check && best_score <= eval - 97) as i32
+                + 306 * (is_valid(td.stack[ply - 1].eval) && best_score <= -td.stack[ply - 1].eval - 136) as i32;
 
-            let scaled_bonus = factor * (153 * depth - 34).min(2474) / 128;
+            let scaled_bonus = factor * (180 * depth - 37).min(2414) / 128;
 
-            td.quiet_history.update(td.board.prior_threats(), !td.board.side_to_move(), pcm_move, scaled_bonus);
+            td.quiet_history.update(td.board.prior_threats(), !stm, prior_move, scaled_bonus);
 
             let entry = &td.stack[ply - 2];
-            if entry.mv.is_some() {
-                let bonus = (156 * depth - 38).min(1169);
-                td.continuation_history.update(entry.conthist, td.stack[ply - 1].piece, pcm_move.to(), bonus);
+            if entry.mv.is_present() {
+                let bonus = (152 * depth - 47).min(1379);
+                td.continuation_history.update(entry.conthist, td.stack[ply - 1].piece, prior_move.to(), bonus);
             }
-        } else if pcm_move.is_noisy() {
-            let captured = td.board.captured_piece().unwrap_or_default().piece_type();
-            let bonus = 60;
+        } else if prior_move.is_noisy() {
+            let captured_type = td.board.captured_piece().piece_type();
+            let bonus = (50 * depth).min(654);
 
             td.noisy_history.update(
                 td.board.prior_threats(),
-                td.board.piece_on(pcm_move.to()),
-                pcm_move.to(),
-                captured,
+                td.board.piece_on(prior_move.to()),
+                prior_move.to(),
+                captured_type,
                 bonus,
             );
         }
     }
 
     tt_pv |= !NODE::ROOT && bound == Bound::Upper && move_count > 2 && td.stack[ply - 1].tt_pv;
-
-    if !NODE::ROOT && best_score >= beta && !is_decisive(best_score) && !is_decisive(alpha) {
-        best_score = (best_score * depth + beta) / (depth + 1);
-    }
 
     #[cfg(feature = "syzygy")]
     if NODE::PV {
@@ -1101,14 +1227,17 @@ fn qsearch<NODE: NodeType>(td: &mut ThreadData, mut alpha: i32, beta: i32, ply: 
     debug_assert!(!NODE::ROOT);
     debug_assert!(ply as usize <= MAX_PLY);
     debug_assert!(-Score::INFINITE <= alpha && alpha < beta && beta <= Score::INFINITE);
+    debug_assert!(NODE::PV || alpha == beta - 1);
 
-    if alpha < Score::ZERO && td.board.upcoming_repetition(ply as usize) {
-        alpha = draw(td);
+    let draw_score = draw(td);
+    if alpha < draw_score && td.board.upcoming_repetition(ply as usize) {
+        alpha = draw_score;
         if alpha >= beta {
             return alpha;
         }
     }
 
+    let stm = td.board.side_to_move();
     let in_check = td.board.in_check();
 
     if NODE::PV {
@@ -1116,8 +1245,8 @@ fn qsearch<NODE: NodeType>(td: &mut ThreadData, mut alpha: i32, beta: i32, ply: 
         td.sel_depth = td.sel_depth.max(ply as i32);
     }
 
-    if td.time_manager.check_time(td) {
-        td.stopped = true;
+    if td.id == 0 && td.time_manager.check_time(td) {
+        td.shared.status.set(Status::STOPPED);
         return Score::ZERO;
     }
 
@@ -1130,7 +1259,7 @@ fn qsearch<NODE: NodeType>(td: &mut ThreadData, mut alpha: i32, beta: i32, ply: 
     }
 
     let hash = td.board.hash();
-    let entry = td.shared.tt.read(hash, td.board.halfmove_clock(), ply);
+    let entry = td.shared.tt.read(hash, td.board.fiftymove_clock(), ply);
 
     let mut tt_score = Score::NONE;
     let mut tt_bound = Bound::None;
@@ -1152,28 +1281,26 @@ fn qsearch<NODE: NodeType>(td: &mut ThreadData, mut alpha: i32, beta: i32, ply: 
         {
             return tt_score;
         }
-
-        if !NODE::PV && !td.reverse_qsearch && entry.mv.is_quiet() && tt_bound != Bound::Upper {
-            td.reverse_qsearch = true;
-            let score = search::<NonPV>(td, alpha, beta, 1, true, ply);
-            td.reverse_qsearch = false;
-            return score;
-        }
     }
 
+    let correction_value = eval_correction(td, ply);
+
     let raw_eval;
+    let eval;
     let mut best_score;
 
     // Evaluation
     if in_check {
         raw_eval = Score::NONE;
+        eval = Score::NONE;
         best_score = -Score::INFINITE;
     } else {
         raw_eval = match &entry {
             Some(entry) if is_valid(entry.raw_eval) => entry.raw_eval,
             _ => td.nnue.evaluate(&td.board),
         };
-        best_score = correct_eval(td, raw_eval, eval_correction(td, ply));
+        eval = correct_eval(td, raw_eval, correction_value);
+        best_score = eval;
 
         if is_valid(tt_score)
             && (!NODE::PV || !is_decisive(tt_score))
@@ -1190,7 +1317,7 @@ fn qsearch<NODE: NodeType>(td: &mut ThreadData, mut alpha: i32, beta: i32, ply: 
     // Stand Pat
     if best_score >= beta {
         if !is_decisive(best_score) && !is_decisive(beta) {
-            best_score = beta + (best_score - beta) / 3;
+            best_score = lerp(best_score, beta, 0.8256);
         }
 
         if entry.is_none() {
@@ -1207,43 +1334,38 @@ fn qsearch<NODE: NodeType>(td: &mut ThreadData, mut alpha: i32, beta: i32, ply: 
     let mut best_move = Move::NULL;
 
     let mut move_count = 0;
-    let mut move_picker = MovePicker::new_qsearch();
+    let mut move_picker = MovePicker::new(Move::NULL, None);
 
-    while let Some(mv) = move_picker.next::<NODE>(td, !in_check || !is_loss(best_score), ply) {
-        if !td.board.is_legal(mv) {
-            continue;
-        }
+    let skip_quiets = |best_score| !in_check || !is_loss(best_score);
 
+    while let Some(mv) = move_picker.next::<NODE>(td, skip_quiets(best_score), ply) {
         move_count += 1;
 
+        let history = if mv.is_quiet() {
+            td.quiet_history.get(td.board.all_threats(), stm, mv) + td.conthist(ply, 1, mv) + td.conthist(ply, 2, mv)
+        } else {
+            td.noisy_history.get(td.board.all_threats(), td.board.moved_piece(mv), mv.to(), td.board.type_on(mv.to()))
+        };
+
         if !is_loss(best_score) {
-            // QS Late Move Pruning (QSLMP)
-            if !NODE::PV && mv.to() != td.board.recapture_square() && move_count >= 3 && !td.board.is_direct_check(mv) {
+            // Late Move Pruning (LMP)
+            if move_count >= 3 && !td.board.is_direct_check(mv) {
                 break;
             }
 
-            // QS Futility Pruning (QSFP)
-            if !in_check
-                && mv.to() != td.board.recapture_square()
-                && best_score + 42 * td.board.piece_on(mv.to()).piece_type().value() / 128 + 104 <= alpha
-                && !td.board.see(mv, 1)
+            // Static Exchange Evaluation Pruning (SEE Pruning)
+            if is_valid(eval)
+                && !td.board.see(mv, (alpha - eval) / 8 - correction_value.abs().min(68) - 74 - history / 48)
             {
-                continue;
-            }
-
-            // QS SEE Pruning (QSSEE)
-            if !td.board.see(mv, -81) {
                 continue;
             }
         }
 
-        make_move(td, ply, mv);
-
+        make_move(td, ply, mv, move_count);
         let score = -qsearch::<NODE>(td, -beta, -alpha, ply + 1);
-
         undo_move(td, mv);
 
-        if td.stopped {
+        if td.shared.status.get() == Status::STOPPED {
             return Score::ZERO;
         }
 
@@ -1270,8 +1392,20 @@ fn qsearch<NODE: NodeType>(td: &mut ThreadData, mut alpha: i32, beta: i32, ply: 
         return mated_in(ply);
     }
 
+    if best_score >= beta && best_move.is_noisy() {
+        let bonus = 100;
+
+        td.noisy_history.update(
+            td.board.all_threats(),
+            td.board.moved_piece(best_move),
+            best_move.to(),
+            td.board.type_on(best_move.to()),
+            bonus,
+        );
+    }
+
     if best_score >= beta && !is_decisive(best_score) && !is_decisive(beta) {
-        best_score = (best_score + beta) / 2;
+        best_score = lerp(best_score, beta, 0.5072);
     }
 
     let bound = if best_score >= beta { Bound::Lower } else { Bound::Upper };
@@ -1286,12 +1420,12 @@ fn qsearch<NODE: NodeType>(td: &mut ThreadData, mut alpha: i32, beta: i32, ply: 
 
 fn eval_correction(td: &ThreadData, ply: isize) -> i32 {
     let stm = td.board.side_to_move();
+    let bucket = td.board.fiftymove_clock_bucket();
     let corrhist = td.corrhist();
 
-    (corrhist.pawn.get(stm, td.board.pawn_key())
-        + corrhist.minor.get(stm, td.board.minor_key())
-        + corrhist.non_pawn[Color::White].get(stm, td.board.non_pawn_key(Color::White))
-        + corrhist.non_pawn[Color::Black].get(stm, td.board.non_pawn_key(Color::Black))
+    (corrhist.pawn.get(stm, td.board.pawn_key(), bucket)
+        + corrhist.non_pawn[Color::White].get(stm, td.board.non_pawn_key(Color::White), bucket)
+        + corrhist.non_pawn[Color::Black].get(stm, td.board.non_pawn_key(Color::Black), bucket)
         + td.continuation_corrhist.get(
             td.stack[ply - 2].contcorrhist,
             td.stack[ply - 1].piece,
@@ -1302,21 +1436,21 @@ fn eval_correction(td: &ThreadData, ply: isize) -> i32 {
             td.stack[ply - 1].piece,
             td.stack[ply - 1].mv.to(),
         ))
-        / 77
+        / 64
 }
 
-fn update_correction_histories(td: &mut ThreadData, depth: i32, diff: i32, ply: isize) {
+fn update_correction_histories(td: &ThreadData, depth: i32, diff: i32, ply: isize) {
     let stm = td.board.side_to_move();
+    let bucket = td.board.fiftymove_clock_bucket();
     let corrhist = td.corrhist();
-    let bonus = (142 * depth * diff / 128).clamp(-4923, 3072);
+    let bonus = (148 * depth * diff / 128).clamp(-4678, 2496);
 
-    corrhist.pawn.update(stm, td.board.pawn_key(), bonus);
-    corrhist.minor.update(stm, td.board.minor_key(), bonus);
+    corrhist.pawn.update(stm, td.board.pawn_key(), bucket, bonus);
 
-    corrhist.non_pawn[Color::White].update(stm, td.board.non_pawn_key(Color::White), bonus);
-    corrhist.non_pawn[Color::Black].update(stm, td.board.non_pawn_key(Color::Black), bonus);
+    corrhist.non_pawn[Color::White].update(stm, td.board.non_pawn_key(Color::White), bucket, bonus);
+    corrhist.non_pawn[Color::Black].update(stm, td.board.non_pawn_key(Color::Black), bucket, bonus);
 
-    if td.stack[ply - 1].mv.is_some() && td.stack[ply - 2].mv.is_some() {
+    if td.stack[ply - 1].mv.is_present() && td.stack[ply - 2].mv.is_present() {
         td.continuation_corrhist.update(
             td.stack[ply - 2].contcorrhist,
             td.stack[ply - 1].piece,
@@ -1325,7 +1459,7 @@ fn update_correction_histories(td: &mut ThreadData, depth: i32, diff: i32, ply: 
         );
     }
 
-    if td.stack[ply - 1].mv.is_some() && td.stack[ply - 4].mv.is_some() {
+    if td.stack[ply - 1].mv.is_present() && td.stack[ply - 4].mv.is_present() {
         td.continuation_corrhist.update(
             td.stack[ply - 4].contcorrhist,
             td.stack[ply - 1].piece,
@@ -1335,22 +1469,26 @@ fn update_correction_histories(td: &mut ThreadData, depth: i32, diff: i32, ply: 
     }
 }
 
-fn update_continuation_histories(td: &mut ThreadData, ply: isize, piece: Piece, sq: Square, bonus: i32) {
+fn update_continuation_histories(td: &ThreadData, ply: isize, piece: Piece, sq: Square, bonus: i32) {
     for offset in [1, 2, 4, 6] {
         let entry = &td.stack[ply - offset];
-        if entry.mv.is_some() {
+        if entry.mv.is_present() {
             td.continuation_history.update(entry.conthist, piece, sq, bonus);
         }
     }
 }
 
-fn make_move(td: &mut ThreadData, ply: isize, mv: Move) {
+fn make_move(td: &mut ThreadData, ply: isize, mv: Move, move_count: i32) {
+    td.shared.tt.prefetch(td.board.key_after(mv));
     td.stack[ply].mv = mv;
     td.stack[ply].piece = td.board.moved_piece(mv);
     td.stack[ply].conthist =
         td.continuation_history.subtable_ptr(td.board.in_check(), mv.is_noisy(), td.board.moved_piece(mv), mv.to());
     td.stack[ply].contcorrhist =
         td.continuation_corrhist.subtable_ptr(td.board.in_check(), mv.is_noisy(), td.board.moved_piece(mv), mv.to());
+    td.stack[ply].move_count = move_count as u16;
+    td.stack[ply].laterality = if ply > 0 { td.stack[ply - 1].laterality } else { 0 }
+        + if move_count > 0 { (move_count.ilog2() as i32 - 1).max(0) } else { 0 };
 
     td.shared.nodes.increment(td.id);
 
@@ -1363,4 +1501,8 @@ fn make_move(td: &mut ThreadData, ply: isize, mv: Move) {
 fn undo_move(td: &mut ThreadData, mv: Move) {
     td.nnue.pop();
     td.board.undo_move(mv);
+}
+
+fn lerp(a: i32, b: i32, t: f32) -> i32 {
+    t.mul_add((b - a) as f32, a as f32) as i32
 }

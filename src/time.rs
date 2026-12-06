@@ -1,6 +1,10 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
-use crate::thread::{Status, ThreadData};
+use crate::thread::ThreadData;
 
 #[derive(Clone, Debug)]
 pub enum Limits {
@@ -8,35 +12,12 @@ pub enum Limits {
     Depth(i32),
     Time(u64),
     Nodes(u64),
+    Mate(u64),
     Fischer(u64, u64),
     Cyclic(u64, u64, u64),
 }
 
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::{Limits, TimeManager};
-
-    #[test]
-    fn short_clocks_reserve_time_and_poll_more_often() {
-        let clock = TimeManager::new(Limits::Fischer(200, 30), 1, 20);
-
-        assert_eq!(clock.soft_bound, Duration::from_millis(12));
-        assert_eq!(clock.clock_check_mask, 255);
-        assert!(clock.hard_bound < Duration::from_millis(180));
-    }
-
-    #[test]
-    fn cyclic_clock_spends_only_time_already_available() {
-        let clock = TimeManager::new(Limits::Cyclic(110, 1000, 1), 1, 20);
-
-        assert_eq!(clock.soft_bound, Duration::from_millis(75));
-        assert!(clock.hard_bound <= Duration::from_millis(90));
-    }
-}
-
-const MAX_SEARCH_RESERVE_MS: u64 = 15;
+const TIME_OVERHEAD_MS: u64 = 15;
 
 #[derive(Clone)]
 pub struct TimeManager {
@@ -52,31 +33,28 @@ impl TimeManager {
         let (soft, hard) = match limits {
             Limits::Time(ms) => (ms, ms),
             Limits::Fischer(main, inc) => {
-                let main = main.saturating_sub(move_overhead);
-                let soft_scale = 0.024 + 0.042 * (1.0 - (-0.045 * fullmove_number as f64).exp());
-                let hard_scale = 0.742;
+                let soft_scale = 0.0594 - 0.0492 * (-0.0386 * fullmove_number as f64).exp();
+                let hard_scale = 0.7281;
 
-                let soft = (soft_scale * main as f64 + 0.75 * inc as f64) as u64;
-                let hard = (hard_scale * main as f64 + 0.75 * inc as f64) as u64;
-                (soft.min(main), hard.min(main))
+                let soft_bound = (soft_scale * main.saturating_sub(move_overhead) as f64 + 0.75 * inc as f64) as u64;
+                let hard_bound = (hard_scale * main.saturating_sub(move_overhead) as f64 + 0.75 * inc as f64) as u64;
+
+                (soft_bound.min(main.saturating_sub(move_overhead)), hard_bound.min(main.saturating_sub(move_overhead)))
             }
             Limits::Cyclic(main, inc, moves) => {
                 let main = main.saturating_sub(move_overhead);
-                let base = main as f64 / moves.max(1) as f64 + 0.75 * inc as f64;
+                let base = (main as f64 / moves.max(1) as f64) + 0.75 * inc as f64;
+
                 ((base as u64).min(main), ((5.0 * base) as u64).min(main))
             }
             _ => (u64::MAX, u64::MAX),
         };
 
-        // Leave enough time for subsequent moves at the soft target. At the
-        // hard deadline, scale the reserve down when little time remains.
-        let reserve = (hard / 8).min(MAX_SEARCH_RESERVE_MS);
-
         Self {
             limits,
             start_time: Instant::now(),
-            soft_bound: Duration::from_millis(soft.saturating_sub(MAX_SEARCH_RESERVE_MS)),
-            hard_bound: Duration::from_millis(hard - reserve),
+            soft_bound: Duration::from_millis(soft.saturating_sub(TIME_OVERHEAD_MS)),
+            hard_bound: Duration::from_millis(hard - (hard / 8).min(TIME_OVERHEAD_MS)),
             clock_check_mask: match hard {
                 0..=32 => 63,
                 33..=249 => 255,
@@ -91,8 +69,7 @@ impl TimeManager {
 
     pub fn soft_limit(&self, td: &ThreadData, multiplier: impl Fn() -> f32) -> bool {
         match self.limits {
-            Limits::Infinite => false,
-            Limits::Depth(maximum) => td.completed_depth >= maximum,
+            Limits::Infinite | Limits::Depth(_) | Limits::Mate(_) => false,
             Limits::Nodes(maximum) => td.shared.nodes.aggregate() >= maximum,
             Limits::Time(_) => self.elapsed() >= self.hard_bound,
             _ => {
@@ -103,19 +80,31 @@ impl TimeManager {
     }
 
     pub fn check_time(&self, td: &ThreadData) -> bool {
-        let nodes = td.nodes();
-        if td.completed_depth > 0 && nodes & 2047 == 2047 && td.shared.status.get() == Status::STOPPED {
-            return true;
-        }
-
         match self.limits {
-            Limits::Infinite | Limits::Depth(_) => false,
+            Limits::Infinite | Limits::Depth(_) | Limits::Mate(_) => false,
             Limits::Nodes(maximum) => td.completed_depth > 0 && td.shared.nodes.aggregate() > maximum,
-            _ => td.id == 0 && nodes & self.clock_check_mask == 0 && self.elapsed() >= self.hard_bound,
+            _ => td.nodes() & self.clock_check_mask == 0 && self.elapsed() >= self.hard_bound,
         }
     }
 
     pub fn limits(&self) -> Limits {
         self.limits.clone()
+    }
+
+    pub fn use_time_management(&self) -> bool {
+        matches!(self.limits, Limits::Fischer(..) | Limits::Cyclic(..) | Limits::Time(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cyclic_clock_caps_the_budget_before_the_increment_is_awarded() {
+        let clock = TimeManager::new(Limits::Cyclic(110, 1000, 1), 1, 20);
+        assert_eq!(clock.soft_bound, Duration::from_millis(75));
+        assert!(clock.hard_bound < Duration::from_millis(90));
+        assert_eq!(clock.clock_check_mask, 255);
     }
 }

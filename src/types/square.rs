@@ -1,11 +1,12 @@
 use std::ops::{Add, BitXor, BitXorAssign, Div, Index, IndexMut};
 
 use super::Bitboard;
+use crate::types::{Color, File, Rank};
 
 /// Represents a square on a bitboard corresponding to the [Little-Endian Rank-File Mapping][LERFM].
 ///
 /// [LERFM]: https://www.chessprogramming.org/Square_Mapping_Considerations#Little-Endian_Rank-File_Mapping
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Debug, Default)]
 #[repr(u8)]
 #[rustfmt::skip]
 pub enum Square {
@@ -23,6 +24,9 @@ pub enum Square {
 
 impl Square {
     pub const NUM: usize = 64;
+    pub const LEFT: i8 = -1;
+    pub const RIGHT: i8 = 1;
+    pub const UP: [i8; 2] = [8, -8];
 
     pub const fn new(value: u8) -> Self {
         debug_assert!(value < Self::NUM as u8);
@@ -34,12 +38,12 @@ impl Square {
         Self::new((rank << 3) | file)
     }
 
-    pub const fn file(self) -> u8 {
-        self as u8 & 7
+    pub const fn file(self) -> File {
+        unsafe { std::mem::transmute(self as u8 & 7) }
     }
 
-    pub const fn rank(self) -> u8 {
-        self as u8 >> 3
+    pub const fn rank(self) -> Rank {
+        unsafe { std::mem::transmute(self as u8 >> 3) }
     }
 
     pub const fn shift(self, offset: i8) -> Self {
@@ -49,8 +53,29 @@ impl Square {
         Self::new(value as u8)
     }
 
+    pub const fn relative_to(self, color: Color) -> Self {
+        match color {
+            Color::White => self,
+            Color::Black => self.flip_rank(),
+        }
+    }
+
+    pub fn distance_from(self, square: Square) -> i32 {
+        let file_dist = (self.file() as i32 - square.file() as i32).abs();
+        let rank_dist = (self.rank() as i32 - square.rank() as i32).abs();
+        file_dist.max(rank_dist)
+    }
+
+    pub const fn flip_rank(self) -> Self {
+        Self::new(self as u8 ^ 56)
+    }
+
     pub const fn to_bb(self) -> Bitboard {
         Bitboard(1 << (self as u8))
+    }
+
+    pub fn is_kingside(self) -> bool {
+        self.file().is_kingside()
     }
 }
 
@@ -104,7 +129,7 @@ impl<T> Index<Square> for [T] {
     type Output = T;
 
     fn index(&self, square: Square) -> &Self::Output {
-        unsafe { self.get_unchecked(square as usize) }
+        &self[square as usize]
     }
 }
 

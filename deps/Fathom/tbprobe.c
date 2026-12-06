@@ -456,6 +456,14 @@ struct TbHashEntry {
 static int tbNumPiece, tbNumPawn;
 static int numWdl, numDtm, numDtz;
 
+struct TbCounters tb_get_file_counters(void) {
+    struct TbCounters counters;
+    counters.wdl = &numWdl;
+    counters.dtm = &numDtm;
+    counters.dtz = &numDtz;
+    return counters;
+}
+
 static struct PieceEntry *pieceEntry;
 static struct PawnEntry *pawnEntry;
 static struct TbHashEntry tbHash[1 << TB_HASHBITS];
@@ -2306,13 +2314,8 @@ static int root_probe_dtz(const Pos *pos, bool hasRepeated, bool useRule50, stru
            : 0;
     m->tbRank = r;
 
-    // Determine the score to be displayed for this move. Assign at least
-    // 1 cp to cursed wins and let it grow to 49 cp as the position gets
-    // closer to a real win.
     m->tbScore =  r >= bound ? TB_VALUE_MATE - TB_MAX_MATE_PLY - 1
-                : r >  0     ? max( 3, r - 800) * TB_VALUE_PAWN / 200
-                : r == 0     ? TB_VALUE_DRAW
-                : r > -bound ? min(-3, r + 800) * TB_VALUE_PAWN / 200
+                : r > -bound ? TB_VALUE_DRAW
                 :             -TB_VALUE_MATE + TB_MAX_MATE_PLY + 1;
   }
   return 1;

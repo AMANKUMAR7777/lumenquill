@@ -1,33 +1,21 @@
 use crate::{
-    lookup::{between, bishop_attacks, king_attacks, knight_attacks, pawn_attacks, queen_attacks, rook_attacks},
-    types::{Bitboard, CastlingKind, Color, File, MoveKind, MoveList, PieceType, Rank, Square},
+    lookup::{
+        between, bishop_attacks, king_attacks, knight_attacks, queen_attacks, ray_pass, relative_diagonal, rook_attacks,
+    },
+    types::{Bitboard, CastlingKind, File, MoveKind, MoveList, PieceType, Square},
 };
 
-#[derive(Eq, PartialEq)]
-enum Kind {
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum MovegenKind {
     Quiet,
     Noisy,
-}
-
-trait MoveGenerator {
-    const KIND: Kind;
-}
-
-struct Quiet;
-impl MoveGenerator for Quiet {
-    const KIND: Kind = Kind::Quiet;
-}
-
-struct Noisy;
-impl MoveGenerator for Noisy {
-    const KIND: Kind = Kind::Noisy;
 }
 
 impl super::Board {
     pub fn has_legal_moves(&self) -> bool {
         let mut list = MoveList::new();
         self.append_all_moves(&mut list);
-        list.iter().any(|entry| self.is_legal(entry.mv))
+        !list.is_empty()
     }
 
     pub fn generate_all_moves(&self) -> MoveList {
@@ -42,145 +30,125 @@ impl super::Board {
     }
 
     pub fn append_quiet_moves(&self, list: &mut MoveList) {
-        self.generate_moves::<Quiet>(list);
+        self.generate_moves(list, MovegenKind::Quiet);
     }
 
     pub fn append_noisy_moves(&self, list: &mut MoveList) {
-        self.generate_moves::<Noisy>(list);
+        self.generate_moves(list, MovegenKind::Noisy);
     }
 
-    fn generate_moves<T: MoveGenerator>(&self, list: &mut MoveList) {
-        self.collect_for::<T, _>(list, Bitboard::ALL, PieceType::King, king_attacks);
+    fn generate_moves(&self, list: &mut MoveList, mgkind: MovegenKind) {
+        let stm = self.side_to_move();
+        let occupancies = self.occupancies();
+        let kind_target = if mgkind == MovegenKind::Quiet { !occupancies } else { self.colors(!stm) };
+        let move_kind = if mgkind == MovegenKind::Quiet { MoveKind::Normal } else { MoveKind::Capture };
+
+        let king_sq = self.king_square(stm);
+        list.push_setwise(king_sq, king_attacks(king_sq) & !self.all_threats() & kind_target, move_kind);
 
         if self.checkers().is_multiple() {
             return;
         }
 
-        let occupancies = self.occupancies();
-        let target = if self.in_check() {
-            between(self.king_square(self.side_to_move), self.checkers().lsb()) | self.checkers().lsb().to_bb()
-        } else {
-            Bitboard::ALL
-        };
+        let mut target =
+            if self.in_check() { between(king_sq, self.checkers().lsb()) | self.checkers() } else { Bitboard::ALL };
+        let pinned = self.pinned(stm);
 
-        self.collect_pawn_moves::<T>(list);
+        self.collect_pawn_moves(list, target, pinned, mgkind); //broken noisy/quiet boundary
 
-        self.collect_for::<T, _>(list, target, PieceType::Knight, knight_attacks);
-        self.collect_for::<T, _>(list, target, PieceType::Bishop, |square| bishop_attacks(square, occupancies));
-        self.collect_for::<T, _>(list, target, PieceType::Rook, |square| rook_attacks(square, occupancies));
-        self.collect_for::<T, _>(list, target, PieceType::Queen, |square| queen_attacks(square, occupancies));
+        target &= kind_target;
 
-        if T::KIND == Kind::Quiet {
+        for knight in self.colored_pieces(stm, PieceType::Knight) & !pinned {
+            list.push_setwise(knight, knight_attacks(knight) & target, move_kind);
+        }
+
+        let bishops = self.colored_pieces(stm, PieceType::Bishop);
+        let rooks = self.colored_pieces(stm, PieceType::Rook);
+        let queens = self.colored_pieces(stm, PieceType::Queen);
+
+        self.collect::<_>(list, target, bishops, move_kind, pinned, |sq| bishop_attacks(sq, occupancies));
+        self.collect::<_>(list, target, rooks, move_kind, pinned, |sq| rook_attacks(sq, occupancies));
+        self.collect::<_>(list, target, queens, move_kind, pinned, |sq| queen_attacks(sq, occupancies));
+
+        if mgkind == MovegenKind::Quiet {
             self.collect_castling(list);
         }
     }
 
-    fn collect_for<T: MoveGenerator, F: Fn(Square) -> Bitboard>(
-        &self, list: &mut MoveList, target: Bitboard, piece: PieceType, attacks: F,
+    fn collect<F: Fn(Square) -> Bitboard>(
+        &self, list: &mut MoveList, target: Bitboard, pieces: Bitboard, move_kind: MoveKind, pinned: Bitboard,
+        attacks: F,
     ) {
-        for from in self.our(piece) {
-            if T::KIND == Kind::Noisy {
-                list.push_setwise(from, attacks(from) & target & self.them(), MoveKind::Capture);
-            }
+        for from in pieces & !pinned {
+            list.push_setwise(from, attacks(from) & target, move_kind);
+        }
 
-            if T::KIND == Kind::Quiet {
-                list.push_setwise(from, attacks(from) & target & !self.occupancies(), MoveKind::Normal);
-            }
+        let king_sq = self.king_square(self.side_to_move());
+        for from in pieces & pinned {
+            let pin_mask = ray_pass(king_sq, from);
+            list.push_setwise(from, attacks(from) & target & pin_mask, move_kind);
         }
     }
 
     fn collect_castling(&self, list: &mut MoveList) {
-        match self.side_to_move {
-            Color::White => {
-                self.collect_castling_kind(list, CastlingKind::WhiteKingside);
-                self.collect_castling_kind(list, CastlingKind::WhiteQueenside);
+        let stm = self.side_to_move();
+        for kind in [CastlingKind::KINDS[stm][0], CastlingKind::KINDS[stm][1]] {
+            if self.castling().is_allowed(kind)
+                && (self.castling_path[kind] & self.occupancies()).is_empty()
+                && (self.castling_threat[kind] & self.all_threats()).is_empty()
+                && !self.pinned(stm).contains(self.castling_rooks[kind])
+            {
+                list.push(self.king_square(stm), kind.landing_square(), MoveKind::Castling);
             }
-            Color::Black => {
-                self.collect_castling_kind(list, CastlingKind::BlackKingside);
-                self.collect_castling_kind(list, CastlingKind::BlackQueenside);
-            }
         }
     }
 
-    fn collect_castling_kind(&self, list: &mut MoveList, kind: CastlingKind) {
-        if self.castling().is_allowed(kind)
-            && (self.castling_path[kind] & self.occupancies()).is_empty()
-            && (self.castling_threat[kind] & self.threats()).is_empty()
-        {
-            let king = self.king_square(self.side_to_move);
-            list.push(king, kind.landing_square(), MoveKind::Castling);
+    fn collect_pawn_captures(&self, list: &mut MoveList, pawns: Bitboard, dir: i8, target: Bitboard) {
+        let captures = pawns.shift(dir) & target;
+        let promos = captures & Bitboard::BOTH_HOME_ROWS;
+        list.push_promotion_capture_setwise(dir, promos);
+        list.push_pawns_setwise(dir, captures ^ promos, MoveKind::Capture);
+
+        let ep = self.en_passant();
+        if ep != Square::None && pawns.contains(ep.shift(-dir)) {
+            list.push(ep.shift(-dir), self.en_passant(), MoveKind::EnPassant);
         }
     }
 
-    fn collect_pawn_moves<T: MoveGenerator>(&self, list: &mut MoveList) {
-        let pawns = self.our(PieceType::Pawn);
-        let seventh_rank = match self.side_to_move {
-            Color::White => Bitboard::rank(Rank::R7),
-            Color::Black => Bitboard::rank(Rank::R2),
-        };
-
-        self.collect_pawn_pushes::<T>(list, pawns, seventh_rank);
-
-        if T::KIND == Kind::Noisy {
-            self.collect_pawn_captures(list, pawns, seventh_rank);
-            self.collect_en_passant_moves(list, pawns);
-        }
-    }
-
-    fn collect_pawn_pushes<T: MoveGenerator>(&self, list: &mut MoveList, pawns: Bitboard, seventh_rank: Bitboard) {
-        let (up, third_rank) = match self.side_to_move {
-            Color::White => (8, Bitboard::rank(Rank::R3)),
-            Color::Black => (-8, Bitboard::rank(Rank::R6)),
-        };
-
+    fn collect_pawn_moves(&self, list: &mut MoveList, target: Bitboard, pinned: Bitboard, mgkind: MovegenKind) {
+        let stm = self.side_to_move();
+        let up = Square::UP[stm];
+        let pawns = self.colored_pieces(stm, PieceType::Pawn);
+        let third_rank = Bitboard::THIRD_RANK[stm];
         let empty = !self.occupancies();
+        let king_sq = self.king_square(stm);
 
-        if T::KIND == Kind::Quiet {
-            let non_promotions = pawns & !seventh_rank;
-            let single_pushes = non_promotions.shift(up) & empty;
+        let pushed_pawns = (pawns & (!pinned | Bitboard::file(king_sq.file()))).shift(up) & empty;
+        let promotions = pushed_pawns & Bitboard::BOTH_HOME_ROWS & target;
+
+        if mgkind == MovegenKind::Quiet {
+            let single_pushes = pushed_pawns ^ promotions;
             let double_pushes = (single_pushes & third_rank).shift(up) & empty;
 
-            list.push_pawns_setwise(up, single_pushes, MoveKind::Normal);
-            list.push_pawns_setwise(up * 2, double_pushes, MoveKind::DoublePush);
-        }
-
-        let promotions = (pawns & seventh_rank).shift(up) & empty;
-        if T::KIND == Kind::Noisy {
-            list.push_pawns_setwise(up, promotions, MoveKind::PromotionQ);
-        }
-        if T::KIND == Kind::Quiet {
+            list.push_pawns_setwise(up, single_pushes & target, MoveKind::Normal);
+            list.push_pawns_setwise(up * 2, double_pushes & target, MoveKind::DoublePush);
             list.push_pawns_setwise(up, promotions, MoveKind::PromotionR);
             list.push_pawns_setwise(up, promotions, MoveKind::PromotionB);
             list.push_pawns_setwise(up, promotions, MoveKind::PromotionN);
         }
-    }
 
-    fn collect_pawn_captures(&self, list: &mut MoveList, pawns: Bitboard, seventh_rank: Bitboard) {
-        let (up_right, up_left) = match self.side_to_move {
-            Color::White => (9, 7),
-            Color::Black => (-7, -9),
-        };
+        if mgkind == MovegenKind::Noisy {
+            list.push_pawns_setwise(up, promotions & target, MoveKind::PromotionQ);
 
-        let promotions = pawns & seventh_rank;
-        let right = (promotions & !Bitboard::file(File::H)).shift(up_right) & self.them();
-        let left = (promotions & !Bitboard::file(File::A)).shift(up_left) & self.them();
+            let target = target & self.colors(!stm);
 
-        list.push_promotion_capture_setwise(up_right, right);
-        list.push_promotion_capture_setwise(up_left, left);
+            let dirs = [up + Square::RIGHT, up + Square::LEFT];
+            let pin_masks = [relative_diagonal(stm, king_sq), relative_diagonal(!stm, king_sq)];
+            let shift_masks = [!Bitboard::file(File::H), !Bitboard::file(File::A)];
 
-        let non_promotions = pawns & !seventh_rank;
-        let right_captures = (non_promotions & !Bitboard::file(File::H)).shift(up_right) & self.them();
-        let left_captures = (non_promotions & !Bitboard::file(File::A)).shift(up_left) & self.them();
-
-        list.push_pawns_setwise(up_right, right_captures, MoveKind::Capture);
-        list.push_pawns_setwise(up_left, left_captures, MoveKind::Capture);
-    }
-
-    fn collect_en_passant_moves(&self, list: &mut MoveList, pawns: Bitboard) {
-        if self.state.en_passant != Square::None {
-            let pawns = pawns & pawn_attacks(self.state.en_passant, !self.side_to_move);
-            for pawn in pawns {
-                list.push(pawn, self.state.en_passant, MoveKind::EnPassant);
+            for i in 0..2 {
+                let the_pawns = pawns & (!pinned | pin_masks[i]) & shift_masks[i];
+                self.collect_pawn_captures(list, the_pawns, dirs[i], target);
             }
         }
     }

@@ -11,7 +11,7 @@ mod magics;
 mod maps;
 
 const BASE_URL: &str = "https://github.com/codedeliveryservice/RecklessNetworks/releases/download/networks";
-const NETWORK_NAME: &str = "v54-5478683c.nnue";
+const NETWORK_NAME: &str = "v60-7f587dfb.nnue";
 
 fn main() {
     generate_model_env();
@@ -20,7 +20,9 @@ fn main() {
     generate_engine_version();
 
     #[cfg(feature = "syzygy")]
-    generate_syzygy_binding();
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
+        generate_syzygy_binding();
+    }
 
     if !Path::new("networks").join(NETWORK_NAME).exists() && env::var("EVALFILE").is_err() {
         download_network();
@@ -77,11 +79,15 @@ fn write(mut buf: BufWriter<File>) -> Result<(), std::io::Error> {
         };
     }
 
+    write_map!("DIAGONALS", "[u64; 64]", maps::generate_diagonal_tables());
+
     write_map!("KING_MAP", "u64", maps::generate_king_map());
     write_map!("KNIGHT_MAP", "u64", maps::generate_knight_map());
 
-    write_map!("WHITE_PAWN_MAP", "u64", maps::generate_white_pawn_map());
-    write_map!("BLACK_PAWN_MAP", "u64", maps::generate_black_pawn_map());
+    write_map!("PAWN_MAP", "[u64; 64]", maps::generate_pawn_map());
+
+    write_map!("RAYPASS", "[u64; 64]", maps::generate_rays_map());
+    write_map!("BETWEEN", "[u64; 64]", maps::generate_between_map());
 
     write_map!("ROOK_MAP", "u64", maps::generate_rook_map());
     write_map!("BISHOP_MAP", "u64", maps::generate_bishop_map());

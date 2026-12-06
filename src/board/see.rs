@@ -21,18 +21,15 @@ impl super::Board {
         }
 
         // In the worst case, we lose a piece, but still end up with a non-negative balance
-        balance -= self.piece_on(mv.from()).value();
-
-        if let Some(promotion) = mv.promotion_piece() {
-            balance -= promotion.value();
-        }
+        balance -= if mv.is_promotion() { mv.promo_piece_type().value() } else { self.piece_on(mv.from()).value() };
 
         if balance >= 0 {
             return true;
         }
 
+        // No need to set the to square for SEE
         let mut occupancies = self.occupancies();
-        occupancies.clear(mv.from()); //Note: No need to set "to" square.
+        occupancies.clear(mv.from());
 
         if mv.is_en_passant() {
             occupancies.clear(mv.to() ^ 8);
@@ -41,8 +38,8 @@ impl super::Board {
         let mut attackers = self.attackers_to(mv.to(), occupancies) & occupancies;
         let mut stm = !self.side_to_move();
 
-        let diagonal = self.pieces(PieceType::Bishop) | self.pieces(PieceType::Queen);
-        let orthogonal = self.pieces(PieceType::Rook) | self.pieces(PieceType::Queen);
+        let diagonal = self.pieces2(PieceType::Bishop, PieceType::Queen);
+        let orthogonal = self.pieces2(PieceType::Rook, PieceType::Queen);
 
         let king_rays =
             [ray_pass(self.king_square(Color::White), mv.to()), ray_pass(self.king_square(Color::Black), mv.to())];
@@ -92,26 +89,51 @@ impl super::Board {
     }
 
     fn move_value(&self, mv: Move) -> i32 {
-        if mv.is_en_passant() {
-            return PieceType::Pawn.value();
-        }
+        let capture = self.type_on(mv.capture_sq());
+        let mut value = capture.value();
 
-        let capture = self.piece_on(mv.to()).piece_type();
-
-        if let Some(promotion) = mv.promotion_piece() {
-            capture.value() + promotion.value() - PieceType::Pawn.value()
-        } else {
-            capture.value()
+        if mv.is_promotion() {
+            value += mv.promo_piece_type().value() - PieceType::Pawn.value()
         }
+        value
     }
 
+    #[cfg(target_feature = "avx512f")]
     fn least_valuable_attacker(&self, attackers: Bitboard) -> PieceType {
-        for index in 0..PieceType::NUM {
-            let piece = PieceType::new(index);
-            if !(self.pieces(piece) & attackers).is_empty() {
-                return piece;
-            }
-        }
-        unreachable!();
+        use std::arch::x86_64::*;
+
+        let overlaps = unsafe {
+            let pieces = _mm512_setr_epi64(
+                (self.pieces(PieceType::Pawn) & attackers).0 as i64,
+                (self.pieces(PieceType::Knight) & attackers).0 as i64,
+                (self.pieces(PieceType::Bishop) & attackers).0 as i64,
+                (self.pieces(PieceType::Rook) & attackers).0 as i64,
+                (self.pieces(PieceType::Queen) & attackers).0 as i64,
+                (self.pieces(PieceType::King) & attackers).0 as i64,
+                0,
+                0,
+            );
+            _mm512_test_epi64_mask(pieces, pieces) as u8
+        };
+
+        let mask = overlaps & 0x3F;
+
+        debug_assert_ne!(mask, 0, "least_valuable_attacker called with empty attackers bitboard");
+
+        PieceType::new(mask.trailing_zeros() as usize)
+    }
+
+    #[cfg(not(target_feature = "avx512f"))]
+    fn least_valuable_attacker(&self, attackers: Bitboard) -> PieceType {
+        let mask = u8::from(!(self.pieces(PieceType::Pawn) & attackers).is_empty())
+            | u8::from(!(self.pieces(PieceType::Knight) & attackers).is_empty()) << 1
+            | u8::from(!(self.pieces(PieceType::Bishop) & attackers).is_empty()) << 2
+            | u8::from(!(self.pieces(PieceType::Rook) & attackers).is_empty()) << 3
+            | u8::from(!(self.pieces(PieceType::Queen) & attackers).is_empty()) << 4
+            | u8::from(!(self.pieces(PieceType::King) & attackers).is_empty()) << 5;
+
+        debug_assert_ne!(mask, 0, "least_valuable_attacker called with empty attackers bitboard");
+
+        PieceType::new(mask.trailing_zeros() as usize)
     }
 }

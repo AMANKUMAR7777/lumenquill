@@ -1,7 +1,7 @@
 use super::Board;
 use crate::{
-    lookup::between,
-    types::{CastlingKind, Color, Piece, PieceType, Square},
+    lookup::{between, ray_pass},
+    types::{CastlingKind, Color, HOME_RANK, KING_TO_FILE, Piece, PieceType, ROOK_TO_FILE, Square},
 };
 
 #[derive(Debug)]
@@ -45,102 +45,48 @@ impl Board {
             }
         }
 
-        board.side_to_move = match parts.next() {
+        let side_to_move = match parts.next() {
             Some("w") => Color::White,
             Some("b") => Color::Black,
             _ => return Err(ParseFenError::InvalidActiveColor),
         };
 
-        board.set_castling(parts.next().unwrap());
+        board.set_castling(parts.next().unwrap_or_default());
 
         board.state.en_passant = parts.next().unwrap_or_default().try_into().unwrap_or_default();
-        board.state.halfmove_clock = parts.next().unwrap_or_default().parse().unwrap_or_default();
-        board.fullmove_number = parts.next().unwrap_or_default().parse().unwrap_or_default();
+        board.state.fiftymove_clock = parts.next().unwrap_or_default().parse().unwrap_or_default();
+        let fullmove_number: usize = parts.next().unwrap_or_default().parse().unwrap_or_default();
+        board.halfmove_number = (2 * fullmove_number) + side_to_move as usize;
 
         board.update_threats();
-        board.update_king_threats();
         board.update_hash_keys();
+        board.validate_en_passant();
 
         Ok(board)
     }
 
     fn set_castling(&mut self, rights: &str) {
         for right in rights.chars() {
-            match right {
-                'K' => {
-                    let mut rook_from = Square::H1;
-                    while self.piece_on(rook_from).piece_type() != PieceType::Rook {
-                        rook_from = rook_from.shift(-1);
-                    }
-
-                    let king_from = self.king_square(Color::White);
-                    self.set_castling_for(CastlingKind::WhiteKingside, king_from, Square::G1, rook_from, Square::F1);
-                }
-                'Q' => {
-                    let mut rook_from = Square::A1;
-                    while self.piece_on(rook_from).piece_type() != PieceType::Rook {
-                        rook_from = rook_from.shift(1);
-                    }
-
-                    let king_from = self.king_square(Color::White);
-                    self.set_castling_for(CastlingKind::WhiteQueenside, king_from, Square::C1, rook_from, Square::D1);
-                }
-                'k' => {
-                    let mut rook_from = Square::H8;
-                    while self.piece_on(rook_from).piece_type() != PieceType::Rook {
-                        rook_from = rook_from.shift(-1);
-                    }
-
-                    let king_from = self.king_square(Color::Black);
-                    self.set_castling_for(CastlingKind::BlackKingside, king_from, Square::G8, rook_from, Square::F8);
-                }
-                'q' => {
-                    let mut rook_from = Square::A8;
-                    while self.piece_on(rook_from).piece_type() != PieceType::Rook {
-                        rook_from = rook_from.shift(1);
-                    }
-
-                    let king_from = self.king_square(Color::Black);
-                    self.set_castling_for(CastlingKind::BlackQueenside, king_from, Square::C8, rook_from, Square::D8);
-                }
-                token @ 'A'..='H' => {
-                    let king_from = self.king_square(Color::White);
-                    let rook_from = Square::from_rank_file(0, token as u8 - b'A');
-
-                    let kind = if king_from.file() < rook_from.file() {
-                        CastlingKind::WhiteKingside
-                    } else {
-                        CastlingKind::WhiteQueenside
-                    };
-
-                    let (king_to, rook_to) = match kind {
-                        CastlingKind::WhiteKingside => (Square::G1, Square::F1),
-                        CastlingKind::WhiteQueenside => (Square::C1, Square::D1),
-                        _ => unreachable!(),
-                    };
-
-                    self.set_castling_for(kind, king_from, king_to, rook_from, rook_to);
-                }
-                token @ 'a'..='h' => {
-                    let king_from = self.king_square(Color::Black);
-                    let rook_from = Square::from_rank_file(7, token as u8 - b'a');
-
-                    let kind = if king_from.file() < rook_from.file() {
-                        CastlingKind::BlackKingside
-                    } else {
-                        CastlingKind::BlackQueenside
-                    };
-
-                    let (king_to, rook_to) = match kind {
-                        CastlingKind::BlackKingside => (Square::G8, Square::F8),
-                        CastlingKind::BlackQueenside => (Square::C8, Square::D8),
-                        _ => unreachable!(),
-                    };
-
-                    self.set_castling_for(kind, king_from, king_to, rook_from, rook_to);
-                }
+            let color = if right.is_uppercase() { Color::White } else { Color::Black };
+            let king_from = self.king_square(color);
+            let search_step = match right.to_ascii_uppercase() {
+                'K' => Square::RIGHT,
+                'Q' => Square::LEFT,
+                c @ 'A'..='H' => c as i8 - b'A' as i8 - king_from.file() as i8,
                 _ => continue,
-            }
+            };
+
+            let rook_from =
+                (ray_pass(king_from, king_from.shift(search_step)) & self.colored_pieces(color, PieceType::Rook)).lsb();
+
+            let king_side = (rook_from > king_from) as usize;
+
+            let rights = CastlingKind::KINDS[color][king_side];
+
+            let king_to = Square::from_rank_file(HOME_RANK[color].clone() as u8, KING_TO_FILE[king_side].clone() as u8);
+            let rook_to = Square::from_rank_file(HOME_RANK[color].clone() as u8, ROOK_TO_FILE[king_side].clone() as u8);
+
+            self.set_castling_for(rights, king_from, king_to, rook_from, rook_to);
         }
     }
 
@@ -193,23 +139,23 @@ impl Board {
         }
 
         fen.push(' ');
-        fen.push_str(&self.side_to_move.to_string());
+        fen.push_str(&self.side_to_move().to_string());
         fen.push(' ');
         fen.push_str(&self.state.castling.to_string(self));
         fen.push(' ');
         fen.push_str(&self.state.en_passant.to_string());
         fen.push(' ');
-        fen.push_str(&self.state.halfmove_clock.to_string());
+        fen.push_str(&self.fiftymove_clock().to_string());
         fen.push(' ');
-        fen.push_str(&self.fullmove_number.to_string());
+        fen.push_str(&self.fullmove_number().to_string());
         fen
     }
 
     pub fn to_ascii(&self) -> String {
         let mut ascii = String::new();
-        ascii.push_str(" +---+---+---+---+---+---+---+---+\n");
+        ascii.push_str("+---+---+---+---+---+---+---+---+\n");
         for rank in (0..8).rev() {
-            ascii.push_str(" |");
+            ascii.push('|');
             for file in 0..8 {
                 let square = Square::from_rank_file(rank, file);
                 let piece = self.piece_on(square);
@@ -217,9 +163,9 @@ impl Board {
                 ascii.push_str(&format!(" {symbol} |"));
             }
             ascii.push_str(&format!(" {}\n", rank + 1));
-            ascii.push_str(" +---+---+---+---+---+---+---+---+\n");
+            ascii.push_str("+---+---+---+---+---+---+---+---+\n");
         }
-        ascii.push_str("   a   b   c   d   e   f   g   h\n");
+        ascii.push_str("  a   b   c   d   e   f   g   h\n");
         ascii
     }
 }

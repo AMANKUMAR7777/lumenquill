@@ -11,6 +11,13 @@ pub struct Bitboard(pub u64);
 
 impl Bitboard {
     pub const ALL: Self = Self(0xFFFFFFFFFFFFFFFF);
+    pub const LIGHT_SQUARES: Self = Self(0x55AA55AA55AA55AA);
+    pub const BOTH_HOME_ROWS: Self = Self(0xFF000000000000FF);
+    pub const SIXTH_RANK: [Self; 2] = [Self::rank(Rank::R6), Self::rank(Rank::R3)];
+    pub const THIRD_RANK: [Self; 2] = [Self::rank(Rank::R3), Self::rank(Rank::R6)];
+    pub const HOME_ROWS: [Self; 2] = [Self::rank(Rank::R1), Self::rank(Rank::R8)];
+    pub const CORNERS: Self = Self(0x8100000000000081);
+    pub const LEVER_RANKS: [Self; 2] = [Self(0x0000FFFF00000000), Self(0x00000000FFFF0000)];
 
     /// Creates a bitboard with all bits set in the specified rank.
     pub const fn rank(rank: Rank) -> Self {
@@ -41,15 +48,19 @@ impl Bitboard {
         Square::new(self.0.trailing_zeros() as u8)
     }
 
+    pub const fn msb(self) -> Square {
+        Square::new(63 - self.0.leading_zeros() as u8)
+    }
+
     pub const fn shift(self, offset: i8) -> Self {
         if offset > 0 { Self(self.0 << offset) } else { Self(self.0 >> -offset) }
     }
 
-    pub fn set(&mut self, square: Square) {
+    pub const fn set(&mut self, square: Square) {
         self.0 |= 1 << square as u64;
     }
 
-    pub fn clear(&mut self, square: Square) {
+    pub const fn clear(&mut self, square: Square) {
         self.0 &= !(1 << square as u64);
     }
 }
@@ -114,19 +125,17 @@ impl Not for Bitboard {
 
 impl std::fmt::Display for Bitboard {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let mut ascii = String::new();
-        ascii.push_str(" +---+---+---+---+---+---+---+---+\n");
+        writeln!(f, "+---+---+---+---+---+---+---+---+")?;
         for rank in (0..8).rev() {
-            ascii.push('|');
+            write!(f, "|")?;
             for file in 0..8 {
                 let square = Square::from_rank_file(rank, file);
                 let symbol = if self.contains(square) { 'X' } else { '.' };
-                ascii.push_str(&format!(" {symbol} |"));
+                write!(f, " {symbol} |")?;
             }
-            ascii.push_str(&format!(" {}\n", rank + 1));
-            ascii.push_str(" +---+---+---+---+---+---+---+---+\n");
+            writeln!(f, " {}", rank + 1)?;
+            writeln!(f, "+---+---+---+---+---+---+---+---+")?;
         }
-        ascii.push_str("   a   b   c   d   e   f   g   h\n");
-        write!(f, "{}", ascii)
+        writeln!(f, "  a   b   c   d   e   f   g   h")
     }
 }

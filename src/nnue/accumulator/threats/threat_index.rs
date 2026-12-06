@@ -3,15 +3,6 @@ use crate::{
     types::{Bitboard, Color, Piece, PieceType, Square},
 };
 
-#[cfg(target_feature = "avx2")]
-mod vectorized;
-#[cfg(target_feature = "avx2")]
-pub use vectorized::*;
-#[cfg(not(target_feature = "avx2"))]
-mod scalar;
-#[cfg(not(target_feature = "avx2"))]
-pub use scalar::*;
-
 #[derive(Copy, Clone)]
 struct PiecePair {
     // Bit layout:
@@ -81,10 +72,10 @@ pub fn initialize() {
     for attacking in Piece::ALL {
         for attacked in Piece::ALL {
             let attacking_piece = attacking.piece_type();
-            let attacking_color = attacking.piece_color();
+            let attacking_color = attacking.color();
 
             let attacked_piece = attacked.piece_type();
-            let attacked_color = attacked.piece_color();
+            let attacked_color = attacked.color();
 
             let map = PIECE_INTERACTION_MAP[attacking_piece][attacked_piece];
             let base = offset_table[attacking]
@@ -109,16 +100,12 @@ pub fn initialize() {
     }
 }
 
-pub fn threat_index(
-    piece: Piece, mut from: Square, attacked: Piece, mut to: Square, mirrored: bool, pov: Color,
-) -> isize {
-    let flip = (7 * (mirrored as u8)) ^ (56 * (pov as u8));
+pub fn threat_index(piece: Piece, from: Square, attacked: Piece, to: Square, mirrored: bool, pov: Color) -> isize {
+    let from = from.relative_to(pov) ^ (7 * (mirrored as u8));
+    let to = to.relative_to(pov) ^ (7 * (mirrored as u8));
 
-    from ^= flip;
-    to ^= flip;
-
-    let attacking = Piece::new(Color::new((piece.piece_color() as u8) ^ (pov as u8)), piece.piece_type());
-    let attacked = Piece::new(Color::new((attacked.piece_color() as u8) ^ (pov as u8)), attacked.piece_type());
+    let attacking = (piece as usize) ^ (pov as usize);
+    let attacked = (attacked as usize) ^ (pov as usize);
 
     unsafe {
         let pair = PIECE_PAIR_LOOKUP[attacking][attacked];

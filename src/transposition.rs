@@ -13,7 +13,7 @@ const AGE_CYCLE: u8 = 1 << 5;
 const AGE_MASK: u8 = AGE_CYCLE - 1;
 
 const _: () = assert!(std::mem::size_of::<Cluster>() == 32);
-const _: () = assert!(std::mem::size_of::<InternalEntry>() == 10);
+const _: () = assert!(std::mem::size_of::<InternalEntry>() == 8);
 
 #[derive(Copy, Clone)]
 pub struct Entry {
@@ -65,16 +65,21 @@ pub enum Bound {
     Upper,
 }
 
-/// Internal representation of a transposition table entry (10 bytes).
+/// Internal representation of a transposition table entry (8 bytes).
 #[derive(Clone)]
 #[repr(C)]
 pub struct InternalEntry {
-    key: u16,      // 2 bytes
-    mv: Move,      // 2 bytes
-    score: i16,    // 2 bytes
-    raw_eval: i16, // 2 bytes
-    depth: i8,     // 1 byte
-    flags: Flags,  // 1 byte
+    mv: Move,         // 2 bytes
+    score: i16,       // 2 bytes
+    raw_eval: i16,    // 2 bytes
+    offset_depth: u8, // 1 byte
+    flags: Flags,     // 1 byte
+}
+
+impl InternalEntry {
+    const fn depth(&self) -> i32 {
+        TtDepth::from_tt(self.offset_depth)
+    }
 }
 
 pub enum TtDepth {}
@@ -82,6 +87,14 @@ pub enum TtDepth {}
 impl TtDepth {
     pub const NONE: i32 = 0;
     pub const SOME: i32 = -1;
+
+    const fn from_tt(offset_depth: u8) -> i32 {
+        offset_depth as i32 - 1
+    }
+
+    fn to_tt(depth: i32) -> u8 {
+        (depth + 1).clamp(u8::MIN as i32, u8::MAX as i32) as u8
+    }
 }
 
 impl InternalEntry {
@@ -94,6 +107,37 @@ impl InternalEntry {
 #[repr(align(32))]
 struct Cluster {
     entries: [InternalEntry; ENTRIES_PER_CLUSTER],
+    keys: u64,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct VerificationKey(u32);
+
+/// Returns the verification key of the hash (bottom 21 bits).
+const fn verification_key(hash: u64) -> VerificationKey {
+    VerificationKey((hash & Cluster::KEY_MASK) as u32)
+}
+
+impl Cluster {
+    const KEY_BITS: usize = 21;
+    const KEY_MASK: u64 = (1 << Self::KEY_BITS) - 1;
+
+    const fn key(&self, index: usize) -> VerificationKey {
+        verification_key(self.keys >> (index * Self::KEY_BITS))
+    }
+
+    const fn set_key(&mut self, index: usize, key: VerificationKey) {
+        self.keys &= !(Self::KEY_MASK << (index * Self::KEY_BITS));
+        self.keys |= (key.0 as u64) << (index * Self::KEY_BITS);
+    }
+
+    const fn lookup_key(&self, key: VerificationKey) -> usize {
+        let bits = 1 | (1 << Self::KEY_BITS) | (1 << (Self::KEY_BITS * 2));
+        let needle = key.0 as u64 * bits;
+        let zeros = self.keys ^ needle;
+        let matches = zeros.wrapping_sub(bits) & !zeros & (bits << (Self::KEY_BITS - 1));
+        matches.trailing_zeros() as usize / Self::KEY_BITS
+    }
 }
 
 /// The transposition table is used to cache previously performed search results.
@@ -149,23 +193,24 @@ impl TranspositionTable {
         };
 
         let key = verification_key(hash);
+        let index = cluster.lookup_key(key);
 
-        for entry in &cluster.entries {
-            if key == entry.key && entry.depth != TtDepth::NONE as i8 {
-                let hit = Entry {
-                    depth: entry.depth as i32,
-                    score: score_from_tt(entry.score as i32, ply, halfmove_clock),
-                    raw_eval: entry.raw_eval as i32,
-                    bound: entry.flags.bound(),
-                    tt_pv: entry.flags.tt_pv(),
-                    mv: entry.mv,
-                };
+        if index < cluster.entries.len() {
+            let entry = &cluster.entries[index];
 
-                return Some(hit);
-            }
+            let hit = Entry {
+                depth: entry.depth(),
+                score: score_from_tt(entry.score as i32, ply, halfmove_clock),
+                raw_eval: entry.raw_eval as i32,
+                bound: entry.flags.bound(),
+                tt_pv: entry.flags.tt_pv(),
+                mv: entry.mv,
+            };
+
+            Some(hit)
+        } else {
+            None
         }
-
-        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -184,33 +229,39 @@ impl TranspositionTable {
         let key = verification_key(hash);
         let tt_age = self.age();
 
-        let mut replacement_slot = None;
-        let mut lowest_quality = i32::MAX;
+        let replacement_index = {
+            let lookup_index = cluster.lookup_key(key);
+            if lookup_index < cluster.entries.len() {
+                lookup_index
+            } else {
+                let mut replacement_index = None;
+                let mut lowest_quality = i32::MAX;
 
-        for candidate in &mut cluster.entries {
-            if candidate.key == key || candidate.depth as i32 == TtDepth::NONE {
-                replacement_slot = Some(candidate);
-                break;
+                for (index, candidate) in cluster.entries.iter().enumerate() {
+                    if candidate.depth() == TtDepth::NONE {
+                        replacement_index = Some(index);
+                        break;
+                    }
+
+                    let quality = candidate.depth() - 4 * candidate.relative_age(tt_age);
+                    if quality < lowest_quality {
+                        replacement_index = Some(index);
+                        lowest_quality = quality;
+                    }
+                }
+
+                replacement_index.unwrap()
             }
+        };
 
-            let quality = candidate.depth as i32 - 4 * candidate.relative_age(tt_age);
-            if quality < lowest_quality {
-                replacement_slot = Some(candidate);
-                lowest_quality = quality;
-            }
-        }
+        let entry_key = cluster.key(replacement_index);
+        let entry = &mut cluster.entries[replacement_index];
 
-        let entry = replacement_slot.unwrap();
-
-        if !(entry.key == key && mv.is_null()) {
+        if !(entry_key == key && mv.is_null()) {
             entry.mv = mv;
         }
 
-        if !force
-            && key == entry.key
-            && depth + 4 + 2 * tt_pv as i32 <= entry.depth as i32
-            && entry.flags.age() == tt_age
-        {
+        if !force && key == entry_key && depth + 4 + 2 * tt_pv as i32 <= entry.depth() && entry.flags.age() == tt_age {
             return;
         }
 
@@ -219,21 +270,21 @@ impl TranspositionTable {
             score += score.signum() * ply as i32;
         }
 
-        entry.key = key;
-        entry.depth = depth as i8;
+        entry.offset_depth = TtDepth::to_tt(depth);
         entry.score = score as i16;
         entry.raw_eval = raw_eval as i16;
         entry.flags = Flags::new(bound, tt_pv, tt_age);
+        cluster.set_key(replacement_index, key);
     }
 
     pub fn prefetch(&self, hash: u64) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            use std::arch::x86_64::{_MM_HINT_T1, _mm_prefetch};
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 
             let index = index(hash, self.len());
             let ptr = self.ptr().add(index).cast();
-            _mm_prefetch::<_MM_HINT_T1>(ptr);
+            _mm_prefetch::<_MM_HINT_T0>(ptr);
         }
 
         // No prefetching for non-x86_64 architectures
@@ -258,11 +309,6 @@ const fn index(hash: u64, len: usize) -> usize {
     // Fast hash table index calculation
     // For details, see: https://lemire.me/blog/2016/06/27/a-fast-alternative-to-the-modulo-reduction
     (((hash as u128) * (len as u128)) >> 64) as usize
-}
-
-/// Returns the verification key of the hash (bottom 16 bits).
-const fn verification_key(hash: u64) -> u16 {
-    hash as u16
 }
 
 /// Adjust mate distance from "plies from the root" to "plies from the current position".
@@ -359,6 +405,7 @@ unsafe fn deallocate(ptr: *mut Cluster, len: usize) {
 }
 
 unsafe fn parallel_clear<T: std::marker::Send>(threads: usize, ptr: *mut T, len: usize) {
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::scope(|scope| {
         let slice = std::slice::from_raw_parts_mut(ptr, len);
 
@@ -367,4 +414,10 @@ unsafe fn parallel_clear<T: std::marker::Send>(threads: usize, ptr: *mut T, len:
             scope.spawn(|| chunk.as_mut_ptr().write_bytes(0, chunk.len()));
         }
     });
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        ptr.write_bytes(0, len);
+    }
 }

@@ -1,13 +1,13 @@
-use std::{ffi, mem, ptr};
+use std::{ffi, mem, ptr, sync::atomic::Ordering};
 
 use crate::{
     bindings::{
-        TB_DRAW, TB_LARGEST, TB_LOSS, TB_MAX_MOVES, TB_WIN, TbMove, TbRootMove, TbRootMoves, tb_init,
+        TB_DRAW, TB_LARGEST, TB_LOSS, TB_MAX_MOVES, TB_WIN, TbRootMove, TbRootMoves, tb_get_file_counters, tb_init,
         tb_probe_root_dtz, tb_probe_root_wdl, tb_probe_wdl,
     },
-    board::Board,
+    board::{Board, NullBoardObserver},
     thread::{RootMove, ThreadData},
-    types::{Color, MAX_PLY, Move, PieceType, Score},
+    types::{Color, MAX_PLY, PieceType, Score},
 };
 
 #[derive(Eq, PartialEq)]
@@ -25,6 +25,16 @@ pub fn initialize(path: &str) -> Option<usize> {
     unsafe {
         tb_init(cpath.as_ptr());
         SIZE = TB_LARGEST as usize;
+
+        let counters = tb_get_file_counters();
+
+        let num_wdl = *counters.wdl;
+        let num_dtm = *counters.dtm;
+        let num_dtz = *counters.dtz;
+
+        if num_wdl > 0 || num_dtm > 0 || num_dtz > 0 {
+            println!("info string Found {} WDL, {} DTM and {} DTZ tablebase files.", num_wdl, num_dtm, num_dtz);
+        }
     };
 
     match size() {
@@ -38,6 +48,8 @@ pub fn size() -> usize {
 }
 
 pub fn probe(board: &Board) -> Option<GameOutcome> {
+    let ep_square = tb_en_passant_square(board);
+
     let code = unsafe {
         tb_probe_wdl(
             board.colors(Color::White).0,
@@ -50,7 +62,7 @@ pub fn probe(board: &Board) -> Option<GameOutcome> {
             board.pieces(PieceType::Pawn).0,
             0,
             0,
-            board.en_passant() as u32 & 0x3F,
+            ep_square,
             board.side_to_move() == Color::White,
         )
     };
@@ -63,32 +75,9 @@ pub fn probe(board: &Board) -> Option<GameOutcome> {
     }
 }
 
-fn reckless_move_to_tb_move(mv: Move) -> TbMove {
-    fn promo_bits_from_piece(pt: PieceType) -> TbMove {
-        match pt {
-            PieceType::Queen => 1,
-            PieceType::Rook => 2,
-            PieceType::Bishop => 3,
-            PieceType::Knight => 4,
-            _ => unreachable!(),
-        }
-    }
-
-    let from = (mv.from() as u16) & 0x3F;
-    let to = (mv.to() as u16) & 0x3F;
-
-    let mut tb_move: TbMove = (from << 6) | to;
-
-    if let Some(pt) = mv.promotion_piece() {
-        let promotion_bits = promo_bits_from_piece(pt) & 0x7;
-        tb_move |= promotion_bits << 12;
-    }
-
-    tb_move
-}
-
 pub fn rank_rootmoves(td: &mut ThreadData) {
     let mut rootmoves_in_c: mem::MaybeUninit<TbRootMoves> = mem::MaybeUninit::uninit();
+    let ep_square = tb_en_passant_square(&td.board);
 
     unsafe {
         let tb_ptr = rootmoves_in_c.as_mut_ptr();
@@ -104,7 +93,7 @@ pub fn rank_rootmoves(td: &mut ThreadData) {
             ptr::write(
                 c_move_ptr,
                 TbRootMove {
-                    move_: reckless_move_to_tb_move(root_move.mv),
+                    move_: root_move.mv.to_tb_move(),
                     pv: [0; MAX_PLY],
                     pvSize: 0,
                     tbScore: 0,
@@ -115,11 +104,11 @@ pub fn rank_rootmoves(td: &mut ThreadData) {
 
         // Helper to copy back from C struct and sort
         let update_rootmoves = |root_moves: &mut Vec<RootMove>, c_rootmoves: &TbRootMoves| {
-            for i in 0..c_rootmoves.size as usize {
-                let tb_move = c_rootmoves.moves[i].move_;
-                if let Some(rm) = root_moves.iter_mut().find(|rm| reckless_move_to_tb_move(rm.mv) == tb_move) {
-                    rm.tb_score = c_rootmoves.moves[i].tbScore;
-                    rm.tb_rank = c_rootmoves.moves[i].tbRank;
+            for i in c_rootmoves.moves.iter().take(c_rootmoves.size as usize) {
+                let tb_move = i.move_;
+                if let Some(rm) = root_moves.iter_mut().find(|rm| rm.mv.to_tb_move() == tb_move) {
+                    rm.tb_score = i.tbScore;
+                    rm.tb_rank = i.tbRank;
                 }
             }
             root_moves.sort_by_key(|rm| std::cmp::Reverse(rm.tb_rank));
@@ -134,11 +123,11 @@ pub fn rank_rootmoves(td: &mut ThreadData) {
             td.board.pieces(PieceType::Bishop).0,
             td.board.pieces(PieceType::Knight).0,
             td.board.pieces(PieceType::Pawn).0,
-            td.board.halfmove_clock() as u32,
+            td.board.fiftymove_clock() as u32,
             0,
-            td.board.en_passant() as u32 & 0x3F,
+            ep_square,
             td.board.side_to_move() == Color::White,
-            false,
+            td.board.has_repeated(),
             true,
             tb_ptr,
         );
@@ -146,8 +135,8 @@ pub fn rank_rootmoves(td: &mut ThreadData) {
         if dtz_success != 0 {
             let c_rootmoves: &TbRootMoves = &*tb_ptr;
             update_rootmoves(&mut td.root_moves, c_rootmoves);
-            td.root_in_tb = true;
-            td.stop_probing_tb = true;
+            td.shared.stop_probing_tb.store(true, Ordering::Relaxed);
+            td.shared.root_in_tb.store(true, Ordering::Relaxed);
             return;
         }
 
@@ -161,9 +150,9 @@ pub fn rank_rootmoves(td: &mut ThreadData) {
             td.board.pieces(PieceType::Bishop).0,
             td.board.pieces(PieceType::Knight).0,
             td.board.pieces(PieceType::Pawn).0,
-            td.board.halfmove_clock() as u32,
+            td.board.fiftymove_clock() as u32,
             0,
-            td.board.en_passant() as u32 & 0x3F,
+            ep_square,
             td.board.side_to_move() == Color::White,
             true,
             tb_ptr,
@@ -172,10 +161,33 @@ pub fn rank_rootmoves(td: &mut ThreadData) {
         if wdl_success != 0 {
             let c_rootmoves: &TbRootMoves = &*tb_ptr;
             update_rootmoves(&mut td.root_moves, c_rootmoves);
-            td.root_in_tb = true;
+            td.shared.root_in_tb.store(true, Ordering::Relaxed);
 
             // Keep probing in search if DTZ is not available and we are winning
-            td.stop_probing_tb = td.root_moves[0].score < Score::ZERO;
+            td.shared.stop_probing_tb.store(td.root_moves[0].tb_score <= Score::ZERO, Ordering::Relaxed);
         }
     }
+}
+
+pub fn normalize_draw_ranks(td: &mut ThreadData) {
+    if !td.shared.root_in_tb.load(Ordering::Relaxed) {
+        return;
+    }
+
+    for i in 0..td.root_moves.len() {
+        let mv = td.root_moves[i].mv;
+        td.board.make_move(mv, &mut NullBoardObserver);
+        let draw = td.board.is_draw(1);
+        td.board.undo_move(mv);
+        if draw {
+            td.root_moves[i].tb_rank = 0;
+            td.root_moves[i].tb_score = Score::ZERO;
+        }
+    }
+
+    td.root_moves.sort_by_key(|rm| std::cmp::Reverse(rm.tb_rank));
+}
+
+const fn tb_en_passant_square(board: &Board) -> u32 {
+    board.en_passant() as u32 & 0x3F
 }

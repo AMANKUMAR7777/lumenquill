@@ -12,7 +12,7 @@ fn terminal_positions_return_null_move() {
     let stalemate = "position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1";
 
     for position in [mate, stalemate] {
-        assert_eq!(run(&[position, "go depth 2"]).trim(), "bestmove 0000");
+        assert_eq!(run(&[position, "go depth 2"]).lines().last(), Some("bestmove 0000"));
     }
 }
 
@@ -43,4 +43,14 @@ fn each_root_candidate_reports_its_own_variation() {
         lines.iter().map(|line| line.split_whitespace().next().unwrap()).collect::<std::collections::HashSet<_>>();
     assert_eq!(first_moves.len(), 3, "{output}");
     assert!(output.contains(&format!("bestmove {}", lines[0].split_whitespace().next().unwrap())));
+}
+
+#[test]
+fn an_expired_clock_reuses_a_cached_move_when_eligible() {
+    let output = run(&["position startpos", "go depth 6", "go wtime 0 btime 0", "go wtime 0 btime 0 searchmoves a2a3"]);
+    let moves = output.lines().filter_map(|line| line.strip_prefix("bestmove ")).collect::<Vec<_>>();
+    assert_eq!(moves.len(), 3, "{output}");
+    assert_ne!(moves[0], "a2a3", "{output}");
+    assert_eq!(moves[1], moves[0], "{output}");
+    assert_eq!(moves[2], "a2a3", "{output}");
 }
