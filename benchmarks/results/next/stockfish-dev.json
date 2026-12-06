@@ -1,0 +1,11 @@
+{
+  "candidate": "Lumenquill",
+  "opponent": "Stockfish-dev-96b1f64e",
+  "pairs": 16,
+  "wins": 10,
+  "draws": 9,
+  "losses": 13,
+  "score": 0.453125,
+  "relative_elo": -32.66801858052781,
+  "one_sided_p_value": 0.80419921875
+}

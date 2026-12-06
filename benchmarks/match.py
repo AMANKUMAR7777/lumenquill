@@ -19,13 +19,19 @@ def main() -> None:
     parser.add_argument("--tc", default="10+0.1")
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--nodes", type=int, help="Search node limit per move for both engines")
     parser.add_argument("--hash", type=int, default=64, help="MiB per engine")
     parser.add_argument("--overhead", type=int, default=75, help="UCI Move Overhead in milliseconds")
     parser.add_argument("--seed", type=int, default=20261206)
+    parser.add_argument("--time-margin", type=int, default=0, help="Fastchess clock tolerance in milliseconds for both engines")
+    parser.add_argument("--allow-pv-warnings", action="store_true", help="Allow known analysis-line warnings while requiring normal game results")
     args = parser.parse_args()
 
-    if min(args.pairs, args.concurrency, args.threads, args.hash) < 1 or args.overhead < 0:
-        parser.error("pairs, concurrency, threads and hash must be positive, and overhead must be nonnegative")
+    if min(args.pairs, args.concurrency, args.threads, args.hash) < 1 or min(args.overhead, args.time_margin) < 0:
+        parser.error("pairs, concurrency, threads and hash must be positive, and clock reserves must be nonnegative")
+
+    if args.nodes is not None and args.nodes < 1:
+        parser.error("a node limit must be positive")
 
     files = (args.fastchess, args.engine, args.opponent, args.openings)
     for filename in files:
@@ -46,14 +52,20 @@ def main() -> None:
     if args.opponent_overhead_option:
         command.append(f"option.{args.opponent_overhead_option}={args.overhead}")
     command += [
-        "-each", f"tc={args.tc}", f"option.Threads={args.threads}", f"option.Hash={args.hash}",
+        "-each", f"tc={args.tc}", f"timemargin={args.time_margin}", f"option.Threads={args.threads}", f"option.Hash={args.hash}",
+    ]
+    if args.nodes is not None:
+        command.append(f"nodes={args.nodes}")
+    command += [
         "-openings", f"file={args.openings.resolve()}", f"format={book_format}", "order=random",
         "-srand", str(args.seed),
         "-rounds", str(args.pairs), "-repeat", "-concurrency", str(args.concurrency),
         "-pgnout", "file=games.pgn", "append=false", "nodes=true", "timeleft=true",
         "-log", "file=warnings.log", "level=warn", "append=false",
-        "-autosaveinterval", "0", "-strict",
+        "-autosaveinterval", "0",
     ]
+    if not args.allow_pv_warnings:
+        command.append("-strict")
     with (output / "match.log").open("w", encoding="utf-8", buffering=1) as log:
         log.write(f"{command!r}\n")
         log.flush()
@@ -67,10 +79,24 @@ def main() -> None:
             if match.wait():
                 raise SystemExit(f"Fastchess exited with code {match.returncode}; see {output / 'match.log'}")
 
+    if args.allow_pv_warnings:
+        warnings = (output / "warnings.log").read_text(encoding="utf-8")
+        allowed = (
+            "Warning; PV continues after threefold repetition",
+            "Warning; Bestmove does not match beginning of last PV",
+        )
+        for warning in warnings.splitlines():
+            if re.match(r"^\[(?:WARN|ERR|FATAL)", warning) and not any(text in warning for text in allowed):
+                raise SystemExit(f"Unexpected Fastchess warning: {warning}")
+
     pgn = (output / "games.pgn").read_text(encoding="utf-8")
     results = re.findall(r'^\[Result "(1-0|0-1|1/2-1/2)"\]$', pgn, re.MULTILINE)
     if len(results) != args.pairs * 2:
         raise SystemExit(f"Expected {args.pairs * 2} completed games, found {len(results)}")
+    if args.allow_pv_warnings:
+        terminations = re.findall(r'^\[Termination "([^"]+)"\]$', pgn, re.MULTILINE)
+        if len(terminations) != len(results) or any(reason != "normal" for reason in terminations):
+            raise SystemExit("The PGN contains an abnormal termination")
 
 
 if __name__ == "__main__":

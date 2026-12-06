@@ -6,7 +6,7 @@ Lumenquill is a Rust chess engine for UCI-compatible GUIs. The 0.2 development b
 - The time manager enforces deadlines from the first search iteration and checks them more frequently when time is tight.
 - UCI searches on checkmate or stalemate return `bestmove 0000`. If time expires before the first depth finishes, the search can reuse a cached move that remains legal and eligible.
 
-The [benchmark report](benchmarks/README.md) describes the matches against Stockfish 19 and Reckless 0.9.0. It includes the settings and game records.
+The [0.2 development benchmarks](benchmarks/next.md) cover the new build. The [0.1.1 benchmark report](benchmarks/README.md) contains the previous release’s match settings and game records.
 
 ## Build and run
 

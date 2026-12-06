@@ -1,0 +1,11 @@
+{
+  "candidate": "Lumenquill",
+  "opponent": "Lumenquill-0.1.1",
+  "pairs": 80,
+  "wins": 46,
+  "draws": 59,
+  "losses": 55,
+  "score": 0.471875,
+  "relative_elo": -19.56390292820164,
+  "one_sided_p_value": 0.8753921608535404
+}
