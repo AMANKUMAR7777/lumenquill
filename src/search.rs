@@ -183,7 +183,7 @@ pub fn start(td: &mut ThreadData, report: Report, thread_count: usize) {
             // Keep a scored move from the partial iteration when available.
             // Otherwise reuse a cached move in the eligible root group.
             if td.root_moves[0].score == -Score::INFINITE
-                && let Some(entry) = td.shared.tt.read(td.board.hash(), td.board.halfmove_clock(), 0)
+                && let Some(entry) = td.shared.tt.read(td.board.hash(), td.board.fiftymove_clock(), 0)
                 && let Some(index) = td
                     .root_moves
                     .iter()
